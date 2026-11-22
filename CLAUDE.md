@@ -1,0 +1,81 @@
+# clamux - notes for coding agents
+
+TypeScript (ESM, Node >= 20) CLI + SDK + MCP server that runs Claude Code / agy sessions in detached pty hosts.
+User-facing docs are in `README.md` (the "How it works" and "Development" sections explain the architecture and the
+source layout). Plans for the clamux-mobile relay link: `docs/relay-integration.md`.
+
+## Hard rules
+
+This machine also runs the **installed** clamux (global npm package, data in `~/.clamux`) that real people and other
+agents depend on. A checkout of this repo is a separate, *work* clamux. Never mix them:
+
+- **Never** `npm link`, `npm i -g`, `npm publish`, or symlink `dist/cli.js` onto the `PATH` (the README's
+  "Development" section suggests `ln -s`/`npm link`: that is for humans, not for agents). Run the work build only as
+  `node dist/cli.js ...` or through the tests.
+- **Never touch `~/.clamux`** or the real sessions in it: no `kill`, `forget`, `clean`, `resume --all`, no
+  reading/writing files there, no MCP `clamux` tools pointed at the real install from tests.
+- **Always run the work build isolated by `HOME`**: `HOME=$(mktemp -d)` (and `USERPROFILE` on Windows), plus a fake
+  `claude`/`agy` on `PATH`. `CLAMUX_HOME` alone is **not** isolation: it only moves `~/.clamux` (`src/paths.ts:7`),
+  while `setup`/`setup --remove` write `~/.claude`, `~/.gemini/config/skills` and `~/.gemini/config/hooks.json`
+  (`src/setup.ts`, `src/sessions.ts:68-76`, pointing real agy sessions at this work build) and `account ...` writes
+  `~/.claude`/`.claude.json` (`src/accounts.ts`). Never run `setup`, `setup --remove` or `account login|add` with the
+  real `HOME`. Also drop the parent's session variables:
+  `CLAMUX_NAME`, `CLAMUX_ID`, `CLAMUX_NOTIFY` (set when you are yourself running inside a clamux session) and
+  `CLAMUX_HOME`.
+- No `git push`, PRs or releases without an explicit OK from the human, each time.
+- Secrets (OAuth client secrets, tokens, keys) never go in git, test fixtures, logs or prompts.
+
+## Build and test
+
+```bash
+npm ci
+npm run typecheck          # tsc --noEmit (strict, noUncheckedIndexedAccess)
+npm run build              # tsup -> dist/cli.js + dist/index.js (+ lazily loaded chunks), tsc -> dist/index.d.ts
+npm test                   # build, then node --test "test/*.test.mjs" (~50 s, real ptys)
+```
+
+Run the suite from a clean environment so nothing from your own session leaks in:
+
+```bash
+T=$(mktemp -d) && env -i PATH="$PATH" HOME="$T" TMPDIR="${TMPDIR:-/tmp}" LANG=en_US.UTF-8 TERM=xterm-256color npm test; rm -rf "$T"
+```
+
+Do **not** set `CLAMUX_HOME` for `npm test`: each test file isolates by `HOME` and expects data under
+`$HOME/.clamux`; a `CLAMUX_HOME` from the environment overrides that and ~13 tests fail.
+
+How the tests isolate themselves (copy this for new tests):
+- Each file makes `/tmp/clx-XXXX` (short path: unix socket paths are limited to ~100 bytes) and points
+  `HOME`/`USERPROFILE` at it, so `paths.ts` resolves `HOME_DIR` to `<tmp>/.clamux` (`test/sdk.test.mjs:11-29`).
+- A `claude` and an `agy` shim in `<tmp>/bin` (first on `PATH`) run `test/fake-claude.mjs` / `test/fake-agy.mjs`,
+  which draw a fake TUI and report lifecycle events through the real `clamux hook`, so state changes are real.
+  `FAKE_WORK_MS`, `FAKE_BRACKETED`, `FAKE_NO_TRANSCRIPT` tune them.
+- `CLAMUX_CLI` points the fakes at the built `dist/cli.js`. Tests import `../dist/index.js`, so always build first
+  (`npm test` does).
+- `test/mcp.test.mjs` and `test/setup.test.mjs` spawn `dist/cli.js` with the same isolated `HOME`/`PATH` in `env`.
+- `after()` kills every live session it created and deletes the temp dir. If a run is interrupted, check
+  `ps -axo pid,command | grep '<worktree>/dist/cli.js host'` and kill only those processes.
+
+## Code conventions
+
+- ESM with explicit `.js` import specifiers; 2-space indent, double quotes, semicolons, ~120-char lines. No linter:
+  match the surrounding code. Comments explain *why*, in plain English.
+- Library functions return `Result` (`{ ok: true } | { ok: false, code, error }`, `src/sessions.ts:32`); the SDK
+  (`src/client.ts`) turns failures into `ClamuxError` with an `ErrorCode` (`src/errors.ts`); the CLI prints
+  `clamux: <message>` and exits 1 (`src/cli.ts:57`).
+- Every path comes from `src/paths.ts` (respects `CLAMUX_HOME`). Never hard-code `~/.clamux`.
+- Files that others read concurrently are written atomically: write `<file>.<pid>.tmp`, then `rename`
+  (`src/status.ts:68`, `src/registry.ts:21`, `src/config.ts:25`). Temp names must not end in `.json`.
+- Anything heavy is imported lazily (`await import(...)`) so `clamux hook`, which runs on every agent event, stays
+  fast; `tsup.config.ts` keeps chunks split for this.
+- Child processes get `childEnv()` (`src/env.ts`), which strips the parent Claude Code instance's variables.
+- Cross-platform: macOS, Linux and Windows (named pipes instead of unix sockets, `.cmd` shims, ConPTY). Keep
+  `process.platform === "win32"` branches working even if you cannot test them.
+- Tests use `node:test` + `node:assert/strict` in `test/*.test.mjs`, against the built `dist/`.
+- Commits: Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`), on a `feat/<slug>` or `fix/<slug>` branch.
+
+## Known flaky test
+
+The test "a session whose claude cannot start fails with HOST_FAILED" (`test/sdk.test.mjs:258`) fails often on
+macOS (2 of 2 clean full-suite runs, 1 of 5 runs alone, at v0.10.0): node-pty does not throw synchronously for a missing executable, so the host
+can register (`src/host.ts:344`) before the agent's exit is noticed, and `createSession` reports success. Rerun it
+alone with `node --test --test-name-pattern="cannot start" test/sdk.test.mjs` before blaming your change.
