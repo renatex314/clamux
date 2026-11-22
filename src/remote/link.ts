@@ -23,6 +23,7 @@ import { LeaseError, acquireLease, releaseLease, type Lease } from "./lease.js";
 import { MAX_MESSAGE, uuidBytes } from "./noise/index.js";
 import { safeCode } from "./oauth.js";
 import { getAccessToken } from "./session.js";
+import { LINK_EXIT_NEEDS_LOGIN, LINK_SERVICE_ENV } from "./autostart.js";
 
 const PREFIX = 16;
 /** ADR 0001: with the doorbell, the WebSocket closes after this long without any device. */
@@ -73,6 +74,9 @@ export interface RunOptions {
   print?: (line: string) => void;
 }
 
+/** Said after the reasons that stop the link until the person logs in again (exit 3, or 0 under the service). */
+const AFTER_LOGIN = " (then `clamux remote enable --autostart` if it ran as a service; it is not restarted by itself)";
+
 /** Runs the link until SIGINT/SIGTERM (or a refusal that cannot be retried). Resolves with the exit code. */
 export async function runLink(opts: RunOptions = {}): Promise<number> {
   const print = opts.print ?? ((l: string) => console.log(l));
@@ -92,13 +96,30 @@ export async function runLink(opts: RunOptions = {}): Promise<number> {
   // Tests only, and only lower: the 5 s between remote creates would make a test suite crawl.
   const gapEnv = Number(process.env.CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS);
   const createIntervalMs = Number.isFinite(gapEnv) && gapEnv >= 0 && process.env.CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS !== "" ? gapEnv : undefined;
+  // Read before the scrub (which drops every CLAMUX_* but CLAMUX_HOME), so it never reaches a session's environment.
+  // The generated service files set it: only then may "needs a login" exit 0 (a service manager restarts a failed
+  // exit every 30 s for ever). Run by hand or by a script, it exits LINK_EXIT_NEEDS_LOGIN (3).
+  const needsLoginCode = process.env[LINK_SERVICE_ENV] === "1" ? 0 : LINK_EXIT_NEEDS_LOGIN;
   scrubEnv();
   const identity = loadIdentity(LINK_DIR);
-  if (!identity) throw new RemoteError("NOT_LOGGED_IN", "not logged in; run `clamux remote login`");
-  await getAccessToken(LINK_DIR, cfg.relayUrl); // fails early with a clear message if the session is over
+  // Not logged in, session over, access cut: only the person can fix these, and a service manager that restarts a
+  // failed link (launchd KeepAlive/SuccessfulExit=false, systemd Restart=on-failure) would start it again every
+  // 30 s for ever. So: say why, then exit 0, which neither restarts.
+  if (!identity) {
+    print(`link: not logged in; run \`clamux remote login\`${AFTER_LOGIN}`);
+    return needsLoginCode;
+  }
+  try {
+    await getAccessToken(LINK_DIR, cfg.relayUrl); // fails early with a clear message if the session is over
+  } catch (e) {
+    // No stored login (identity but no tokens) is "not logged in" too: same answer, same exit code.
+    if (!(e instanceof RemoteError) || (e.code !== "SESSION_ENDED" && e.code !== "NOT_LOGGED_IN")) throw e;
+    print(`link: ${e.message}${AFTER_LOGIN}`);
+    return needsLoginCode;
+  }
 
   const runId = crypto.randomUUID();
-  const link = new Link(cfg, identity, runId, print, firebase, idleMs, pushGroupMs, createIntervalMs);
+  const link = new Link(cfg, identity, runId, print, firebase, idleMs, pushGroupMs, createIntervalMs, needsLoginCode);
   // One link per CLAMUX_HOME, and how `link status|stop` reach it (control.ts).
   const control = await startControl(LINK_DIR, {
     status: () => ({ ...link.state() }),
@@ -154,6 +175,7 @@ class Link {
     private readonly idleMs = IDLE_CLOSE_MS,
     private readonly pushGroupMs: number | undefined = undefined,
     createIntervalMs: number | undefined = undefined,
+    private readonly needsLoginCode = LINK_EXIT_NEEDS_LOGIN,
   ) {
     this.channels = new Channels(LINK_DIR, identity.clientId, identity.keyPair, {
       send: (deviceId, message) => this.sendFrame(deviceId, message),
@@ -267,7 +289,7 @@ class Link {
         continue;
       }
       if (this.revoked) {
-        this.giveUp("access to this account was cut by the relay (REVOKED); run `clamux remote login` to see its state");
+        this.giveUp("access to this account was cut by the relay (REVOKED); run `clamux remote login` to see its state", false);
         break;
       }
       if (this.noEntitlement) {
@@ -276,7 +298,7 @@ class Link {
         await sleep(NO_ENTITLEMENT_WAIT_MS, signal);
         if (signal.aborted) break;
         await getAccessToken(LINK_DIR, this.cfg.relayUrl, Number.POSITIVE_INFINITY).catch((e) => {
-          if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message);
+          if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message, false);
         });
         continue;
       }
@@ -319,7 +341,7 @@ class Link {
       this.lease = await this.acquire();
     } catch (e) {
       if (e instanceof LeaseError && e.reason !== "instance_limit" && e.reason !== "no_entitlement") return this.giveUp(e.message);
-      if (e instanceof RemoteError && e.code === "SESSION_ENDED") return this.giveUp(e.message);
+      if (e instanceof RemoteError && e.code === "SESSION_ENDED") return this.giveUp(e.message, false);
       this.print(`link: lease renewal failed (${e instanceof RemoteError ? e.code : "error"}); trying again`);
     }
     this.scheduleRenew();
@@ -347,13 +369,17 @@ class Link {
     } catch (e) {
       if (e instanceof LeaseError && e.reason === "no_entitlement") this.noEntitlement = true; // the loop waits
       else if (e instanceof LeaseError && e.reason !== "instance_limit") this.giveUp(e.message);
-      else if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message);
+      else if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message, false);
     }
   }
 
-  private giveUp(message: string): void {
+  /**
+   * The link ends. `restart: false` for what only the person can fix (access cut, session over): exit 0, which the
+   * service managers do not restart; anything else exits 1 and may be tried again by them.
+   */
+  private giveUp(message: string, restart = true): void {
     this.lease = null; // nothing to release: it is not ours any more
-    this.fatal = { code: 1, message };
+    this.fatal = { code: restart ? 1 : this.needsLoginCode, message: restart ? message : `${message}${AFTER_LOGIN}` };
     this.abort.abort();
     this.leaseAbort.abort();
     this.wakeUp?.();
@@ -381,7 +407,7 @@ class Link {
     try {
       token = await this.token();
     } catch (e) {
-      if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message);
+      if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message, false);
       return 1006;
     }
     const url = new URL(`${this.cfg.relayUrl}/v1/connect`);
@@ -431,7 +457,7 @@ class Link {
         try {
           await getAccessToken(LINK_DIR, this.cfg.relayUrl, Number.POSITIVE_INFINITY);
         } catch (e) {
-          if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message);
+          if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message, false);
         }
       }
     });

@@ -126,6 +126,11 @@ export interface LoopbackOptions {
   /** Where pasted redirect addresses come from (default: stdin), with `noBrowser`. */
   input?: NodeJS.ReadableStream;
   timeoutMs?: number;
+  /**
+   * A sign-in the person has to do again right now (account deletion, protocol v1 §0.3): `prompt=login` and
+   * `max_age=0`, so Google includes a fresh `auth_time` in the ID token.
+   */
+  reauth?: boolean;
 }
 
 const PAGE = (msg: string) =>
@@ -217,7 +222,8 @@ export async function loopbackLogin(opts: LoopbackOptions): Promise<string> {
       code_challenge_method: "S256",
       state,
       nonce,
-      prompt: "select_account",
+      prompt: opts.reauth ? "login" : "select_account",
+      ...(opts.reauth ? { max_age: "0" } : {}),
     })) {
       authUrl.searchParams.set(k, v);
     }

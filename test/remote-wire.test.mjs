@@ -652,8 +652,18 @@ describe("link: doorbell, pushes, entitlement", { timeout: 240_000 }, () => {
     await link.waitFor(/link: online/);
     control(S.link, { t: "error", code: "REVOKED" });
     S.link.close(4401);
-    assert.equal(await within(link.exited, 10_000, "the link to exit"), 1);
-    assert.match(link.out, /REVOKED.*run `clamux remote login`/);
+    // By hand or from a script: its own code, 3 ("needs a login"), not a plain failure.
+    assert.equal(await within(link.exited, 10_000, "the link to exit"), 3);
+    assert.match(link.out, /REVOKED.*run `clamux remote login`.*not restarted by itself/);
+  });
+
+  test("4401 with REVOKED under the autostart service (CLAMUX_LINK_SERVICE=1): exit 0, which launchd and systemd do not restart", async () => {
+    const link = await startLink({ ...ENV, CLAMUX_LINK_SERVICE: "1" });
+    await link.waitFor(/link: online/);
+    control(S.link, { t: "error", code: "REVOKED" });
+    S.link.close(4401);
+    assert.equal(await within(link.exited, 10_000, "the link to exit"), 0);
+    assert.match(link.out, /REVOKED/);
   });
 
   test("no token (relay, custom, ID, Firebase refresh) in anything the link printed", () => {

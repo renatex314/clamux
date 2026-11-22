@@ -697,7 +697,11 @@ describe("clamux remote pair / devices / instances / autostart", { timeout: 240_
     assert.match(plist, /<string>\/opt\/node dir\/bin\/node<\/string>\s*<string>\/w\/dist\/cli.js<\/string>\s*<string>remote<\/string>\s*<string>link<\/string>\s*<string>run<\/string>/);
     assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
     assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
-    assert.ok(!plist.includes("CLAMUX_HOME"), "default home: no env");
+    // The restart rules the link's exit codes rely on: only a FAILED exit restarts it. The link exits 0 for what only
+    // the person can fix (not logged in, session over, access cut), so these two must stay exactly as they are.
+    assert.match(plist, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/);
+    assert.ok(!plist.includes("CLAMUX_HOME"), "default home: no CLAMUX_HOME");
+    assert.match(plist, /<key>EnvironmentVariables<\/key>\s*<dict>\s*<key>CLAMUX_LINK_SERVICE<\/key>\s*<string>1<\/string>\s*<\/dict>/);
     assert.deepEqual(mac.activate, [["/bin/launchctl", ["bootstrap", "gui/501", macFile]]]);
     const macOther = internals.autostartPlan(env("darwin", { clamuxHome: "/data/a&b" }));
     assert.match(Object.values(macOther.files)[0], /<key>CLAMUX_HOME<\/key>\s*<string>\/data\/a&amp;b<\/string>/);
@@ -708,11 +712,14 @@ describe("clamux remote pair / devices / instances / autostart", { timeout: 240_
     assert.match(unit, /^ExecStart="\/opt\/node dir\/bin\/node" "\/w\/dist\/cli.js" "remote" "link" "run"$/m);
     assert.match(unit, /^Environment="CLAMUX_HOME=\/data\/50%%"$/m);
     assert.match(unit, /^Restart=on-failure$/m);
+    assert.match(unit, /^Environment=CLAMUX_LINK_SERVICE=1$/m);
+    assert.match(unit, /^RestartPreventExitStatus=3$/m);
+    assert.ok(!/^Restart=(always|on-success)$/m.test(unit) && !/^RestartForceExitStatus=/m.test(unit), "a clean exit is never restarted");
     assert.deepEqual(lin.activate, [["systemctl", ["--user", "daemon-reload"]], ["systemctl", ["--user", "enable", "--now", lin.name]]]);
 
     const win = internals.autostartPlan(env("win32", { clamuxHome: "C:\\Users\\ana\\.clamux", home: "C:\\Users\\ana", node: "C:\\node\\node.exe", cli: "C:\\w\\cli.js" }));
     assert.deepEqual(Object.keys(win.files), ["C:\\Users\\ana\\.clamux\\link\\autostart.cmd"]);
-    assert.equal(Object.values(win.files)[0], '@echo off\r\n"C:\\node\\node.exe" "C:\\w\\cli.js" remote link run\r\n');
+    assert.equal(Object.values(win.files)[0], '@echo off\r\nset "CLAMUX_LINK_SERVICE=1"\r\n"C:\\node\\node.exe" "C:\\w\\cli.js" remote link run\r\n');
     assert.equal(win.activate[0][0], "C:\\Windows\\System32\\schtasks.exe");
     assert.deepEqual(win.activate[0][1].slice(0, 8), ["/Create", "/TN", win.name, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"]);
     assert.throws(() => internals.autostartPlan(env("win32", { clamuxHome: "C:\\a%PATH%", home: "C:\\a", node: "n", cli: "c" })), /special characters/);

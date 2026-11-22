@@ -35,6 +35,9 @@ export const EVENT_TICK_MS = 500;
  * BUSY = the session is working/waiting (a `send` may be forced after the user confirms); RATE = too many requests in
  * flight on this channel (retry later; forcing means nothing there).
  */
+/** Why a RATE: the app switches on this, never on the message text. */
+export type RateReason = "sessions_cap" | "create_interval" | "in_flight";
+
 type ErrorCode = "BUSY" | "RATE" | "NOT_FOUND" | "TIMEOUT" | "DENIED" | "BAD_REQUEST" | "INTERNAL";
 
 /** Named keys only (ADR 0002 §4); free text goes through `send`. */
@@ -104,7 +107,7 @@ export function encodeReply(reply: object, max = MAX_PLAINTEXT): Uint8Array[] {
 }
 
 class RpcFail extends Error {
-  constructor(readonly code: ErrorCode, message: string) {
+  constructor(readonly code: ErrorCode, message: string, readonly reason?: RateReason) {
     super(message);
   }
 }
@@ -210,13 +213,13 @@ export class RpcConnection {
     } catch {
       // keep null
     }
-    return encodeReply({ id, ok: false, error: { code: "RATE", message: "too many requests in flight; try again" } });
+    return encodeReply({ id, ok: false, error: { code: "RATE", reason: "in_flight" satisfies RateReason, message: "too many requests in flight; try again" } });
   }
 
   /** Handles one plaintext request; returns the plaintext messages to send back (in order). */
   async handle(plaintext: Uint8Array): Promise<Uint8Array[]> {
-    const fail = (id: number | null, code: ErrorCode, message: string) =>
-      encodeReply({ id, ok: false, error: { code, message } });
+    const fail = (id: number | null, code: ErrorCode, message: string, reason?: RateReason) =>
+      encodeReply({ id, ok: false, error: { code, ...(reason ? { reason } : {}), message } });
     if (plaintext.length > MAX_PLAINTEXT) return fail(null, "BAD_REQUEST", "request too large");
     let raw: unknown;
     try {
@@ -245,9 +248,9 @@ export class RpcConnection {
       if (AUDITED.has(op as Op)) this.audit(op, a.name, "ok");
       return encodeReply({ id, ok: true, result });
     } catch (e) {
-      const [code, message] = errorOf(e);
-      this.audit(op, a.name, code);
-      return fail(id, code, message);
+      const [code, message, reason] = errorOf(e);
+      this.audit(op, a.name, reason ? `${code}:${reason}` : code);
+      return fail(id, code, message, reason);
     }
   }
 
@@ -351,7 +354,7 @@ export class RpcConnection {
     if (!this.o.creates) return;
     const max = Math.min(MAX_REMOTE_SESSIONS, this.o.maxRemoteSessions ?? MAX_REMOTE_SESSIONS);
     const live = this.liveRemote() - (except !== undefined && this.cx.get(except)?.live ? 1 : 0);
-    if (live >= max) throw new RpcFail("RATE", "too many sessions created from the phone; close one first");
+    if (live >= max) throw new RpcFail("RATE", "too many sessions created from the phone; close one first", "sessions_cap");
   }
 
   /** The limits on a remote `create`: at most MAX_REMOTE_SESSIONS alive, at least MIN_CREATE_INTERVAL_MS apart. */
@@ -361,7 +364,7 @@ export class RpcConnection {
     this.checkCap();
     const now = (this.o.now ?? Date.now)();
     const gap = Math.min(MIN_CREATE_INTERVAL_MS, this.o.createIntervalMs ?? MIN_CREATE_INTERVAL_MS);
-    if (now - c.lastAt < gap) throw new RpcFail("RATE", "creating sessions too fast; wait a few seconds");
+    if (now - c.lastAt < gap) throw new RpcFail("RATE", "creating sessions too fast; wait a few seconds", "create_interval");
     c.lastAt = now; // set before the create starts: a failing create costs its interval too
   }
 
@@ -428,8 +431,8 @@ export class RpcConnection {
 }
 
 /** Protocol error code and a fixed message: local error text (paths, account names) never goes to the phone. */
-function errorOf(e: unknown): [ErrorCode, string] {
-  if (e instanceof RpcFail) return [e.code, e.message];
+function errorOf(e: unknown): [ErrorCode, string, RateReason?] {
+  if (e instanceof RpcFail) return [e.code, e.message, e.reason];
   if (e instanceof ClamuxError) {
     switch (e.code) {
       case "NOT_FOUND": return ["NOT_FOUND", "no such session"];

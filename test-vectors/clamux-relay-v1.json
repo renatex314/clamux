@@ -438,5 +438,17 @@
       ],
       "fail_at": 2
     }
+  ],
+  "delete_account_nonce": [
+    {
+      "account_id": "11111111-2222-4333-8444-555555555555",
+      "challenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "53kxO18VH1zCrJ6LbTQvx-2ejLs-JAMjt--xazMOt-w"
+    },
+    {
+      "account_id": "0b5c1e0a-7f3e-4d2a-9c61-3a8f5e2d1b47",
+      "challenge": "rLFR2NdoO6HJjPYQGuijXXGtGDjKWq_RvGmYHdnvK0w",
+      "nonce": "c5ExQiz1H38K4a-qTb4LWAVXhBSuzO1yVfyC-mdUzlQ"
+    }
   ]
 }

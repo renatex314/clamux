@@ -11,9 +11,11 @@ export const VECTORS_FILE = path.join(root, "test-vectors/clamux-relay-v1.json")
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const utf8 = (s) => new TextEncoder().encode(s);
+const b64u = (b) => Buffer.from(b).toString("base64url");
 
 export async function buildVectors() {
   const noise = await import(pathToFileURL(path.join(root, "dist-test/noise.js")).href);
+  const remote = await import(pathToFileURL(path.join(root, "dist-test/remote.js")).href);
   const testing = await import(pathToFileURL(path.join(root, "dist-test/noise-testing.js")).href);
   const { createHash } = await import("node:crypto");
   const secret = (label) => new Uint8Array(createHash("sha256").update(`clamux-relay/v1 test vector: ${label}`).digest());
@@ -272,6 +274,12 @@ export async function buildVectors() {
       messages: rekey,
     },
     negative,
+    // Protocol v1 §0.3: the nonce the Google sign-in carries for an account deletion. The app and the clamux both
+    // compute it; the relay checks it. Inputs are ASCII strings; output is base64url.
+    delete_account_nonce: [
+      { account_id: "11111111-2222-4333-8444-555555555555", challenge: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+      { account_id: ids.instance_id, challenge: b64u(secret("deletion challenge")) },
+    ].map((c) => ({ ...c, nonce: remote.deleteNonce(c.account_id, c.challenge) })),
   };
 }
 

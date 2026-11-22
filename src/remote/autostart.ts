@@ -63,6 +63,11 @@ function cmdSafe(s: string): string {
   return s;
 }
 
+/** Set by the generated service files; the link reads it before it scrubs its environment (see link.ts). */
+export const LINK_SERVICE_ENV = "CLAMUX_LINK_SERVICE";
+/** `link run` exit code for "needs a login" (not logged in, session ended, access cut) when not run by the service. */
+export const LINK_EXIT_NEEDS_LOGIN = 3;
+
 export interface AutostartPlan {
   /** Files to write: absolute path -> contents. */
   files: Record<string, string>;
@@ -82,9 +87,9 @@ export function plan(env: AutostartEnv): AutostartPlan {
     const label = `dev.clamux.link.${id}`;
     const file = path.join(env.home, "Library", "LaunchAgents", `${label}.plist`);
     const args = [env.node, env.cli, "remote", "link", "run"].map((a) => `    <string>${xml(a)}</string>`).join("\n");
-    const envBlock = needsHome
-      ? `  <key>EnvironmentVariables</key>\n  <dict>\n    <key>CLAMUX_HOME</key>\n    <string>${xml(env.clamuxHome)}</string>\n  </dict>\n`
-      : "";
+    // CLAMUX_LINK_SERVICE=1: the link knows it runs as the service, so it may exit 0 for "needs a login" (no restart).
+    const envBlock = `  <key>EnvironmentVariables</key>\n  <dict>\n${needsHome
+      ? `    <key>CLAMUX_HOME</key>\n    <string>${xml(env.clamuxHome)}</string>\n` : ""}    <key>${LINK_SERVICE_ENV}</key>\n    <string>1</string>\n  </dict>\n`;
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -121,7 +126,7 @@ ${envBlock}  <key>RunAtLoad</key>
   if (env.platform === "win32") {
     const name = `clamux-link-${id}`;
     const script = path.win32.join(env.clamuxHome, "link", "autostart.cmd");
-    const lines = ["@echo off", ...(needsHome ? [`set "CLAMUX_HOME=${cmdSafe(env.clamuxHome)}"`] : []),
+    const lines = ["@echo off", ...(needsHome ? [`set "CLAMUX_HOME=${cmdSafe(env.clamuxHome)}"`] : []), `set "${LINK_SERVICE_ENV}=1"`,
       `"${cmdSafe(env.node)}" "${cmdSafe(env.cli)}" remote link run`, ""];
     const schtasks = system32("schtasks.exe");
     return {
@@ -139,7 +144,9 @@ After=network-online.target
 
 [Service]
 ExecStart=${[env.node, env.cli, "remote", "link", "run"].map(systemdArg).join(" ")}
-${needsHome ? `Environment=${systemdArg(`CLAMUX_HOME=${env.clamuxHome}`)}\n` : ""}Restart=on-failure
+${needsHome ? `Environment=${systemdArg(`CLAMUX_HOME=${env.clamuxHome}`)}\n` : ""}Environment=${LINK_SERVICE_ENV}=1
+Restart=on-failure
+RestartPreventExitStatus=${LINK_EXIT_NEEDS_LOGIN}
 RestartSec=30
 
 [Install]

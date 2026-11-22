@@ -22,6 +22,8 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
                                        (paired phones will have to pair again)
   clamux remote link run [--takeover]  connect this computer to the relay for the paired phones (foreground; Ctrl-c
                                        stops it). --takeover: take the instance over from another computer (3/day)
+                                       exit codes: 0 stopped, 1 error, 3 needs a login (not logged in, session ended,
+                                       access cut); the autostart service exits 0 there so it is not restarted
   clamux remote link status|stop       show or stop the running link
   clamux remote pair                   pair a phone: shows a QR code for the clamux app, then asks you to confirm
   clamux remote pair --show-link       also print the pairing link (for a phone without a camera; it holds a secret)
@@ -30,6 +32,12 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
                                        unpair a phone from this computer (--everywhere: from the whole account)
   clamux remote instances              your computers and which are online
   clamux remote instances release <id> free another computer's online slot
+  clamux remote account delete [--no-browser | --local-only]
+                                       delete your remote account for good: the relay's data, every registered
+                                       computer and phone, the subscription (canceled, unused part refunded), and
+                                       this computer's remote key and login. Asks you to type DELETE and to sign in
+                                       with Google again. --local-only: only this computer's side (for an account
+                                       that is already gone), no sign-in
   clamux remote enable [--autostart]   start the link in the background (--autostart: also at every login)
   clamux remote disable                stop the link and remove the autostart
   clamux remote subscribe [basic|pro] [--no-browser]
@@ -208,6 +216,14 @@ export async function runRemote(argv: string[]): Promise<void> {
           ...(values.plan !== undefined ? { change: values.plan } : {}), noBrowser: Boolean(values["no-browser"]),
           ...(testPollMs() !== undefined ? { pollMs: testPollMs() as number } : {}),
         }, print);
+        if (code !== 0) process.exit(code);
+        return;
+      }
+      case "account": {
+        if (rest[0] !== "delete") throw new RemoteError("INVALID", "usage: clamux remote account delete [--no-browser | --local-only]");
+        const { values } = parseArgs({ args: rest.slice(1), options: { "no-browser": { type: "boolean" }, "local-only": { type: "boolean" } } });
+        const { deleteAccount } = await import("./account.js");
+        const code = await deleteAccount({ noBrowser: Boolean(values["no-browser"]), localOnly: Boolean(values["local-only"]) }, print);
         if (code !== 0) process.exit(code);
         return;
       }

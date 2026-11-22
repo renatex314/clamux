@@ -113,7 +113,8 @@ How the tests isolate themselves (copy this for new tests):
   segment, existing, realpath inside the home or the group's own dir; default the group's dir, else the home; the
   session inherits the link's scrubbed environment (the integration test checks it). At most
   `MAX_REMOTE_SESSIONS` (20) live sessions made by the remote channel per link (kill frees; resume and rename follow
-  the count) and `MIN_CREATE_INTERVAL_MS` (5 s) between creates, else RATE; a group whose folder is a filesystem root
+  the count) and `MIN_CREATE_INTERVAL_MS` (5 s) between creates, else RATE with `reason` `sessions_cap` |
+  `create_interval` (and `in_flight` for the 16-pending cap): the app switches on `reason`, never on the message; a group whose folder is a filesystem root
   is DENIED. Remote names are `REMOTE_NAME` (first char alphanumeric); the local `validName` is unchanged.
   `CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS` (tests; only lowers, read before the scrub). `subscribe {states, screen}`:
   one subscription (so one screen) per channel, polled every 500 ms, a screen event only when it changed; stopped by
@@ -131,11 +132,35 @@ How the tests isolate themselves (copy this for new tests):
   refused with `CLAUDECODE` set (inside Claude Code the output goes to the conversation).
   The handshake's `destroy()` zeroes psk/ephemeral/state at the end. `devices revoke` unpins first, tells the link
   (`revoked` on the control socket) to drop the open channel, then the relay. `instances [release]`.
+- Account deletion (`src/remote/account.ts`, `clamux remote account delete [--no-browser | --local-only]`, protocol
+  v1 §0.3): refused when `CLAMUX_NAME` or `CLAUDECODE` is set (an agent could type the word), then needs a terminal.
+  Explains, then asks to type `DELETE` (exact; anything else cancels before anything is asked of Google or the relay).
+  Freshness is a server-issued single-use challenge: `POST /v1/accounts/me/deletion-challenge` (Bearer) ->
+  `{challenge, expiresAt}`; a new Google sign-in (`prompt=login`, `max_age=0`) whose nonce is `deleteNonce(accountId, challenge)`
+  (vector in `test-vectors/clamux-relay-v1.json`, `delete_account_nonce`); `DELETE /v1/accounts/me {idToken,
+  challenge}` (45 s, no bearer). `auth_time` is required for an instance (we ask `max_age=0`): present and within 5 min of now in
+  both directions (only the app may omit it); the e-mail must match the stored login. A retry starts again from a new challenge. **Nothing local
+  is touched until the relay answers 200 `deleted: true`**; 503/no answer/401/429/other answers keep every file. The one
+  exception is a 503 with `deletion: "pending"` (the relay REGISTERED it and finishes by itself): said so, "no need to
+  repeat", and the local side goes the same way; a 503 without that field says "nothing was deleted". The challenge's
+  5 minutes are measured on the local clock from when it arrived (`CLAMUX_TEST_DELETE_CHALLENGE_MS`, tests, only
+  shorter), not by the relay's `expiresAt`. Then:
+  stop the link, remove the autostart, delete `LINK_DIR` (`remote.json` lives outside it and stays). `--local-only`
+  is that last step alone (same typed word, no sign-in, no relay call, works without a login): the way out when the
+  account is already gone (a lost answer, a deletion from the phone). Tokens and ID tokens are never printed.
+  `test/remote-account.test.mjs` (fake Google and relay, node-pty for the terminal).
 - Autostart (`src/remote/autostart.ts`, `remote enable --autostart|disable`): launchd / systemd --user / Task
   Scheduler, named per CLAMUX_HOME. The service-manager call is a parameter: tests use the plan and a fake runner in
   the temp HOME; never install or call `launchctl`/`systemctl`/`schtasks` from a test.
 - Control socket (`control.ts`): directory must be ours and 0700, the socket ours and not a symlink (checked by
   client and server); long paths go to `$XDG_RUNTIME_DIR`/`os.tmpdir()`; lines over 16 KB cut the connection.
+- Service restarts: launchd (`KeepAlive`/`SuccessfulExit=false`) and systemd (`Restart=on-failure`) restart a link that
+  exits non-zero every 30 s. What only the person can fix (not logged in, no stored login, session ended, access cut
+  by REVOKED) is logged, and `link run` exits **3** (`LINK_EXIT_NEEDS_LOGIN`; documented in `remote help`); under the
+  autostart service it exits **0**. The generated service files set `CLAMUX_LINK_SERVICE=1` (launchd
+  `EnvironmentVariables`, systemd `Environment=`, the Windows script's `set`) and the systemd unit adds
+  `RestartPreventExitStatus=3`. The link reads `CLAMUX_LINK_SERVICE` **before** `scrubEnv()`, which then drops it, so it
+  never reaches a session (the clean-environment test runs with it set). Other fatal ends (lost lease, ...) exit 1.
 - Link + doorbell: with Firebase configured the link holds the lease and the doorbell and opens the WebSocket only on
   a ring or a pairing; it closes it after 2 min without devices (`CLAMUX_TEST_LINK_IDLE_MS` for tests, read before
   the env scrub). Without Firebase it stays connected (old behaviour). 402/4402 -> "subscription needed", wait 15 min

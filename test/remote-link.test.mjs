@@ -84,6 +84,7 @@ const server = http.createServer(async (req, res) => {
   const j = body ? JSON.parse(body) : {};
   if (req.url === "/v1/auth/refresh" && req.method === "POST") {
     relay.refreshCalls++;
+    if (j.refreshToken === "revoked-refresh") return json(res, 401, { error: "unauthorized" }); // a session the relay ended
     const t = {
       tokenType: "Bearer", accountId: "11111111-2222-4333-8444-555555555555",
       accessToken: `at-${crypto.randomBytes(16).toString("hex")}`, accessTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -294,6 +295,7 @@ const ENV = {
   CLAMUX_NOTIFY: "1", CLAMUX_LEAK_CANARY: "must-not-reach-a-session", CLAUDECODE: "1",
   // Sessions the link creates: slow turns (BUSY tests) and their environment written to envDir.
   FAKE_WORK_MS: "2500", FAKE_ENV_DIR: path.join(tmp, "envs"),
+  CLAMUX_LINK_SERVICE: "1", // as the generated service files set it: must not reach the sessions the link starts
   CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS: "1", // the real 5 s between creates is tested on RpcConnection directly
 };
 fs.mkdirSync(ENV.FAKE_ENV_DIR);
@@ -495,8 +497,9 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     const call = async (c, op, args) => JSON.parse(dec.decode((await c.handle(enc.encode(JSON.stringify({ id: ++id, op, args }))))[0]));
     const create = (c, n) => call(c, "create", { name: n });
     assert.equal((await create(one, "n0")).ok, true);
-    assert.equal((await create(one, "n1")).error.code, "RATE", "second create inside 5 s");
-    assert.equal((await create(two, "n1")).error.code, "RATE", "the interval is per instance, not per channel");
+    const fast = (await create(one, "n1")).error;
+    assert.deepEqual([fast.code, fast.reason], ["RATE", "create_interval"], "second create inside 5 s");
+    assert.equal((await create(two, "n1")).error.reason, "create_interval", "the interval is per instance, not per channel");
     now += 4999;
     assert.equal((await create(one, "n1")).error.code, "RATE");
     now += 1;
@@ -509,6 +512,7 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     now += 5000;
     const over = await create(one, "n20");
     assert.equal(over.error.code, "RATE");
+    assert.equal(over.error.reason, "sessions_cap", "the cap, not the interval (the 5 s had passed)");
     assert.match(over.error.message, /too many sessions/);
     assert.equal(sessions.has("n20"), false);
     // A session made some other way does not count; killing one remote session frees a slot.
@@ -519,7 +523,7 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     // kill + resume must not get round the cap.
     now += 5000;
     assert.equal((await create(one, "n21")).error.code, "RATE");
-    assert.equal((await call(one, "resume", { name: "n3" })).error.code, "RATE");
+    assert.equal((await call(one, "resume", { name: "n3" })).error.reason, "sessions_cap");
     assert.equal(sessions.get("n3").live, false);
     await call(one, "kill", { name: "n4" });
     assert.equal((await call(one, "resume", { name: "n3" })).ok, true);
@@ -565,6 +569,7 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     assert.equal((await call(devs[0], 1, "share1")).ok, true);
     const second = await call(devs[1], 1, "share2");
     assert.equal(second.error?.code, "RATE", "the other device's create counts against the same cap");
+    assert.equal(second.error?.reason, "sessions_cap");
     assert.equal(made.has("share2"), false);
   });
 
@@ -935,6 +940,9 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     const replies = await within(A.burst("screen", { name: "s1" }, 40), 15_000, "40 replies");
     const rate = replies.filter((r) => r.ok === false && r.error.code === "RATE");
     assert.ok(rate.length >= 1, "some RATE");
+    assert.ok(rate.every((r) => r.error.reason === "in_flight"), "in_flight");
+    // Other errors carry no reason.
+    assert.equal((await A.rpc("get", { name: "ghost" })).error.reason, undefined);
     assert.ok(!replies.some((r) => r.ok === false && r.error.code === "BUSY"), "BUSY is only for a busy session");
     assert.ok(replies.filter((r) => r.ok).length >= 16);
     assert.equal(replies.length, 40);
@@ -963,6 +971,46 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     } finally {
       victim.kill();
       fs.rmSync(path.join(linkDir, "link.pid"), { force: true });
+    }
+  });
+
+  test("not logged in, or a session that has ended: by hand exit 3; as the service (CLAMUX_LINK_SERVICE=1) exit 0, so nothing restarts it in a loop", async () => {
+    const other = fs.mkdtempSync("/tmp/clxe-");
+    try {
+      const run = (service) => new Promise((resolve) => {
+        const env = { ...ENV, HOME: other, USERPROFILE: other };
+        if (!service) delete env.CLAMUX_LINK_SERVICE;
+        const p = spawn(process.execPath, [path.join(root, "dist/cli.js"), "remote", "link", "run"], { env, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "";
+        const t = setTimeout(() => p.kill("SIGKILL"), 15_000);
+        p.stdout.on("data", (d) => (out += d));
+        p.stderr.on("data", (d) => (out += d));
+        p.on("close", (code) => (clearTimeout(t), outputs.push(out), resolve({ code, out })));
+      });
+      const none = await run(false);
+      assert.equal(none.code, internals.LINK_EXIT_NEEDS_LOGIN, none.out);
+      assert.equal(internals.LINK_EXIT_NEEDS_LOGIN, 3);
+      assert.match(none.out, /link: not logged in; run `clamux remote login`.*not restarted by itself/);
+      // Read before the environment is scrubbed, or this would be 3 too.
+      assert.equal((await run(true)).code, 0);
+      const dir = path.join(other, ".clamux", "link");
+      internals.loadOrCreateIdentity(dir);
+      internals.saveSession(dir, relayUrl, {
+        accountId: "11111111-2222-4333-8444-555555555555", accessToken: "expired-access",
+        accessTokenExpiresAt: new Date(Date.now() - 3_600_000).toISOString(), refreshToken: "revoked-refresh",
+        refreshTokenExpiresAt: new Date(Date.now() - 1000).toISOString(),
+      });
+      const ended = await run(false);
+      assert.equal(ended.code, 3, ended.out);
+      // The ended session was cleared: an identity with no tokens is "not logged in" too, not a plain failure.
+      assert.ok(!fs.existsSync(path.join(dir, "tokens.json")));
+      const noTokens = await run(false);
+      assert.equal(noTokens.code, 3, noTokens.out);
+      assert.match(noTokens.out, /link: not logged in; run `clamux remote login`.*not restarted by itself/);
+      assert.equal((await run(true)).code, 0, "as the service");
+      assert.match(ended.out, /link: your remote session has ended.*not restarted by itself/);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
     }
   });
 
