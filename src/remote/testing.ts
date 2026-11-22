@@ -14,3 +14,8 @@ export { encodeReply, MAX_PLAINTEXT } from "./rpc.js";
 export { scrubEnv } from "./link.js";
 export { counterOf, SseParser, startWakeListener, WAKE_TIMING } from "./wake.js";
 export { loadFirebaseConfig } from "./config.js";
+export { plan as autostartPlan, install as installAutostart, uninstall as uninstallAutostart } from "./autostart.js";
+export { pairingUrl, PAIR_IN_SESSION_MESSAGE } from "./commands.js";
+export { fingerprint } from "./pairing.js";
+export { checkEndpoint, controlEndpoint } from "./control.js";
+export { loadPinnedDevices, updatePinnedDevices } from "./devices.js";

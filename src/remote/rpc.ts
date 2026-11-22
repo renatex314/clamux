@@ -110,7 +110,8 @@ export class RpcConnection {
       case "list":
         return cx.list().map(sessionView);
       case "groups":
-        return cx.groups().map((g) => ({ name: g.name, sessions: g.sessions }));
+        // `dir` (where new sessions of the group start) is what the app shows; args, account and agent stay local.
+        return cx.groups().map((g) => ({ name: g.name, dir: g.dir ?? null, sessions: g.sessions }));
       case "get": {
         const s = cx.get(args.name as string);
         if (!s) throw new ClamuxError("NOT_FOUND", "no such session");

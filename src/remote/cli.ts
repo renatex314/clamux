@@ -22,7 +22,15 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
                                        (paired phones will have to pair again)
   clamux remote link run [--takeover]  connect this computer to the relay for the paired phones (foreground; Ctrl-c
                                        stops it). --takeover: take the instance over from another computer (3/day)
-  clamux remote link status|stop       show or stop the running link`;
+  clamux remote link status|stop       show or stop the running link
+  clamux remote pair                   pair a phone: shows a QR code for the clamux app, then asks you to confirm
+  clamux remote devices                the paired phones
+  clamux remote devices revoke <id> [--everywhere]
+                                       unpair a phone from this computer (--everywhere: from the whole account)
+  clamux remote instances              your computers and which are online
+  clamux remote instances release <id> free another computer's online slot
+  clamux remote enable [--autostart]   start the link in the background (--autostart: also at every login)
+  clamux remote disable                stop the link and remove the autostart`;
 
 const print = (line: string) => console.log(line);
 
@@ -92,12 +100,44 @@ async function logout(args: string[]): Promise<void> {
   print(forget ? "Logged out, and this instance's key was deleted." : "Logged out. (This instance's key is kept for the next login.)");
 }
 
+/** `clamux remote enable [--autostart]`: the link in the background now, and at every login with --autostart. */
+async function enable(args: string[]): Promise<void> {
+  const { values } = parseArgs({ args, options: { autostart: { type: "boolean" } } });
+  const { linkStatus } = await import("./link.js");
+  if (!loadSession(LINK_DIR)) throw new RemoteError("NOT_LOGGED_IN", "not logged in; run `clamux remote login`");
+  if (values.autostart) {
+    const a = await import("./autostart.js");
+    // A link started by hand would make the service's link exit at once; stop it so the service owns the link.
+    const { stopLink } = await import("./link.js");
+    await stopLink();
+    const p = a.install(a.currentEnv()); // the service manager starts the link right away
+    print(`Autostart on (${p.name}): the link starts at every login.`);
+  } else if (!(await linkStatus())) {
+    const { spawn } = await import("node:child_process");
+    const { selfPath } = await import("../paths.js");
+    spawn(process.execPath, [selfPath(), "remote", "link", "run"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  }
+  for (let i = 0; i < 50 && !(await linkStatus()); i++) await new Promise((r) => setTimeout(r, 200));
+  print((await linkStatus()) ? "The link is running." : "The link did not start; run `clamux remote link run` to see why.");
+}
+
+/** `clamux remote disable`: removes the autostart (if any) and stops the link. */
+async function disable(): Promise<void> {
+  const a = await import("./autostart.js");
+  const { stopLink } = await import("./link.js");
+  const removed = a.uninstall(a.currentEnv());
+  const stopped = await stopLink();
+  print(`${removed ? "Autostart removed. " : ""}${stopped ? "The link was stopped." : "The link was not running."}`);
+}
+
 async function link(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const { linkStatus, runLink, stopLink } = await import("./link.js");
   switch (sub) {
     case "run": {
       const { values } = parseArgs({ args: rest, options: { takeover: { type: "boolean" } } });
+      // Already running is not a failure: exit 0, or launchd/systemd would restart us in a loop.
+      if (await linkStatus()) return print("link: already running (`clamux remote link status`)");
       const code = await runLink({ takeover: Boolean(values.takeover), print });
       if (code !== 0) process.exit(code);
       return;
@@ -123,6 +163,29 @@ export async function runRemote(argv: string[]): Promise<void> {
         return await login(rest);
       case "logout":
         return await logout(rest);
+      case "pair": {
+        const { pair } = await import("./commands.js");
+        const code = await pair(print);
+        if (code !== 0) process.exit(code);
+        return;
+      }
+      case "devices": {
+        const c = await import("./commands.js");
+        const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { everywhere: { type: "boolean" } } });
+        if (positionals[0] === undefined) return await c.devices(print);
+        if (positionals[0] === "revoke" && positionals[1]) return await c.revokeDevice(positionals[1], Boolean(values.everywhere), print);
+        throw new RemoteError("INVALID", "usage: clamux remote devices [revoke <id> [--everywhere]]");
+      }
+      case "instances": {
+        const c = await import("./commands.js");
+        if (rest[0] === undefined) return await c.instances(print);
+        if (rest[0] === "release" && rest[1]) return await c.releaseInstance(rest[1], print);
+        throw new RemoteError("INVALID", "usage: clamux remote instances [release <id>]");
+      }
+      case "enable":
+        return await enable(rest);
+      case "disable":
+        return await disable();
       case "link":
         return await link(rest);
       case undefined:
@@ -149,7 +212,7 @@ export async function runRemote(argv: string[]): Promise<void> {
         return;
       }
       default:
-        throw new RemoteError("INVALID", `unknown remote command '${sub}' (login, logout, link)`);
+        throw new RemoteError("INVALID", `unknown remote command '${sub}' (login, logout, link, pair, devices, instances, enable, disable)`);
     }
   } catch (e) {
     if (e instanceof RemoteError) {

@@ -57,6 +57,13 @@ export class SymmetricState {
     return pt;
   }
 
+  /** Zeroes the chaining key, the handshake hash and the handshake CipherState's key. Idempotent. */
+  destroy(): void {
+    this.ck.fill(0);
+    this.h.fill(0);
+    this.cs.destroy();
+  }
+
   /** Two CipherStates: the first for initiator → responder, the second for responder → initiator. */
   split(): [CipherState, CipherState] {
     const [k1, k2] = hkdfN(this.ck, EMPTY, 2) as [Uint8Array, Uint8Array];

@@ -357,10 +357,12 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     assert.match(st.out, /link: running \(pid \d+\), connected, 0 phone channel\(s\) open/);
   });
 
-  test("a second link for the same CLAMUX_HOME refuses to start", async () => {
+  test("a second link for the same CLAMUX_HOME does not start (and exits 0: no restart loop under a service manager)", async () => {
+    const leases = relay.leaseCalls.length;
     const r = await cli(["link", "run"]);
-    assert.equal(r.code, 1);
-    assert.match(r.err, /already running/);
+    assert.equal(r.code, 0);
+    assert.match(r.out, /already running/);
+    assert.equal(relay.leaseCalls.length, leases, "it did not even ask for a lease");
   });
 
   test("KK handshake with a pinned device; read-only RPC over the channel", async () => {

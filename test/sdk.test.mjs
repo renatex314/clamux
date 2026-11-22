@@ -471,11 +471,18 @@ describe("Clamux SDK", () => {
         for (let i = 0; i < 100 && !re.test(out); i++) await sleep(50);
         assert.match(out, re);
       };
-      await until(/f2/);
-      for (const k of keys) { p.write(k.key); await until(k.then); }
-      p.write("q");
-      await new Promise((r) => p.onExit(r));
-      return out;
+      let exited = false;
+      const exit = new Promise((r) => p.onExit(() => { exited = true; r(); }));
+      try {
+        await until(/f2/);
+        for (const k of keys) { p.write(k.key); await until(k.then); }
+        p.write("q");
+        await exit;
+        return out;
+      } finally {
+        // A failed step must not leave the dashboard running: it would keep this file (and the suite) from ending.
+        if (!exited) p.kill();
+      }
     };
     await dashboard([{ key: "\r", then: /▸ f1/ }]); // the first line is group f1: Enter folds it
     assert.deepEqual(JSON.parse(fs.readFileSync(ui, "utf8")).folded, ["f1"]);

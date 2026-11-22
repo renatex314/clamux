@@ -409,6 +409,38 @@ describe("review fixes (security review of m0-noise-ts)", () => {
   });
 });
 
+describe("destroy()", () => {
+  test("zeroes the psk, the ephemeral and the symmetric state, and breaks the handshake (idempotent)", () => {
+    const s = noise.generateKeyPair();
+    const r = noise.generateKeyPair();
+    const psk = new Uint8Array(32).fill(9);
+    const hs = noise.createHandshake({ pattern: "IKpsk2", initiator: true, prologue: new Uint8Array(0), s, rs: r.publicKey, psk });
+    hs.writeMessage(); // now it holds an ephemeral, a chaining key and a cipher key
+    const kept = { psk: hs.psk, e: hs.e.secretKey, ck: hs.ss.ck, h: hs.ss.h };
+    hs.destroy();
+    for (const [k, v] of Object.entries(kept)) assert.ok(v.every((b) => b === 0), `${k} zeroed`);
+    assert.equal(hs.psk, null);
+    assert.equal(hs.e, null);
+    assert.equal(noiseCode(() => hs.readMessage(new Uint8Array(96))), "BROKEN");
+    hs.destroy();
+    assert.deepEqual([...psk], new Array(32).fill(9), "the caller's psk is a copy, left alone");
+    assert.ok(s.secretKey.some((b) => b !== 0), "the static key belongs to the caller: untouched");
+  });
+
+  test("a completed but not split handshake also zeroes its transport keys", () => {
+    const d = noise.generateKeyPair();
+    const i = noise.generateKeyPair();
+    const dev = noise.createHandshake({ pattern: "KK", initiator: true, prologue: new Uint8Array(0), s: d, rs: i.publicKey });
+    const ins = noise.createHandshake({ pattern: "KK", initiator: false, prologue: new Uint8Array(0), s: i, rs: d.publicKey });
+    ins.readMessage(dev.writeMessage());
+    dev.readMessage(ins.writeMessage());
+    const keys = dev.result.map((c) => c.k);
+    dev.destroy();
+    assert.ok(keys.every((k) => k.every((b) => b === 0)));
+    assert.equal(noiseCode(() => noise.transportOf(dev)), "BROKEN");
+  });
+});
+
 describe("loading", () => {
   /** Files reachable from `entry` through static imports only (dynamic `import()` is what keeps chunks lazy). */
   function staticClosure(entry) {

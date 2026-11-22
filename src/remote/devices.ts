@@ -7,6 +7,7 @@
 import path from "node:path";
 import { RemoteError } from "./errors.js";
 import { readPrivateJson, writePrivate } from "./secure-fs.js";
+import { withLock } from "./session.js";
 
 export interface PinnedDevice {
   deviceId: string;
@@ -44,6 +45,19 @@ export function loadPinnedDevices(dir: string): Map<string, PinnedDevice> {
     });
   }
   return out;
+}
+
+/**
+ * Read-modify-write of devices.json under its own lock (`devices.lock`, across processes), re-reading the file
+ * inside it: a pairing that pins and a revocation that unpins at the same time can never undo each other.
+ */
+export async function updatePinnedDevices<T>(dir: string, change: (devices: Map<string, PinnedDevice>) => T | Promise<T>): Promise<T> {
+  return withLock(dir, "devices.lock", async () => {
+    const devices = loadPinnedDevices(dir);
+    const result = await change(devices);
+    savePinnedDevices(dir, devices.values());
+    return result;
+  });
 }
 
 export function savePinnedDevices(dir: string, devices: Iterable<PinnedDevice>): void {

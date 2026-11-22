@@ -55,6 +55,12 @@ export class CipherState {
     this.k = encrypt(this.k, MAX_NONCE, EMPTY, ZEROS32).slice(0, KEYLEN);
   }
 
+  /** Zeroes the key (best effort in JS) and leaves the state without one. Idempotent. */
+  destroy(): void {
+    this.k?.fill(0);
+    this.k = null;
+  }
+
   private checkNonce(): void {
     if (this.n >= MAX_NONCE) throw new NoiseError("NONCE_EXHAUSTED", "nonce exhausted; start a new handshake");
   }

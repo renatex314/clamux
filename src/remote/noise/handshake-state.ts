@@ -209,6 +209,23 @@ export class HandshakeState {
     return this.pattern.messages[this.next] as readonly Token[];
   }
 
+  /**
+   * Abandons the handshake and zeroes what it holds: psk, chaining key, the handshake CipherState's key, our
+   * ephemeral and the remote one, and the transport CipherStates not handed out by `split()` yet. Every later call
+   * throws BROKEN. Leaves our static key `s` alone (it belongs to the caller). Idempotent. Mirrors the Kotlin one.
+   */
+  destroy(): void {
+    this.broken = true;
+    this.psk?.fill(0);
+    this.psk = null;
+    this.e?.secretKey.fill(0);
+    this.e = null;
+    this.re = null;
+    if (this.result) for (const c of this.result) c.destroy();
+    this.result = null;
+    this.ss.destroy();
+  }
+
   /** A fresh ephemeral key pair for the `e` token. Overridden only by testing.ts. */
   protected generateEphemeral(): KeyPair {
     return generateKeyPair();

@@ -10,7 +10,11 @@ import type WebSocketT from "ws";
 import { LINK_DIR } from "../paths.js";
 import { Channels } from "./channels.js";
 import { loadRemoteConfig, type RemoteConfig } from "./config.js";
+import type net from "node:net";
+import { send as sendLine, type Msg } from "../ipc.js";
 import { askLink, startControl } from "./control.js";
+import { PairingSession } from "./pairing.js";
+import { RelayHttpError, relayCall } from "./relay.js";
 import { RemoteError } from "./errors.js";
 import { loadIdentity, type InstanceIdentity } from "./identity.js";
 import { LeaseError, acquireLease, releaseLease, type Lease } from "./lease.js";
@@ -72,7 +76,11 @@ export async function runLink(opts: RunOptions = {}): Promise<number> {
   const runId = crypto.randomUUID();
   const link = new Link(cfg, identity, runId, print);
   // One link per CLAMUX_HOME, and how `link status|stop` reach it (control.ts).
-  const control = await startControl(LINK_DIR, { status: () => ({ ...link.state() }), stop: () => link.stop() });
+  const control = await startControl(LINK_DIR, {
+    status: () => ({ ...link.state() }),
+    stop: () => link.stop(),
+    other: (m, sock) => link.onLocal(m, sock),
+  });
   const stop = () => link.stop();
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
@@ -93,6 +101,7 @@ class Link {
   private fatal: { code: number; message: string } | null = null;
   private readonly channels: Channels;
   private readonly startedAt = new Date().toISOString();
+  private pairing: { session: PairingSession; sock: net.Socket; answer: ((yes: boolean) => void) | null } | null = null;
 
   constructor(
     private readonly cfg: RemoteConfig,
@@ -296,11 +305,90 @@ class Link {
 
   private forceRefresh = false;
 
+  /**
+   * Requests on the local control socket other than status/stop (control.ts): only this user's processes can reach
+   * it. `pair` hands over a pairing window and its psk (from `clamux remote pair`, which keeps the connection open
+   * to ask the user); `revoked` drops a device's open channel at once after a local revocation.
+   */
+  onLocal(m: Msg, sock: net.Socket): void {
+    const UUIDV = UUID;
+    if (m.t === "pair") {
+      const psk = typeof m.psk === "string" ? Buffer.from(m.psk, "base64url") : null;
+      const expiresAt = typeof m.expiresAt === "string" ? Date.parse(m.expiresAt) : NaN;
+      if (typeof m.windowId !== "string" || !UUIDV.test(m.windowId) || psk?.length !== 32 || Number.isNaN(expiresAt)) {
+        psk?.fill(0);
+        return sendLine(sock, { t: "pair-failed", reason: "bad request" });
+      }
+      if (this.pairing) {
+        psk.fill(0);
+        return sendLine(sock, { t: "pair-failed", reason: "another pairing is in progress" });
+      }
+      const p: NonNullable<Link["pairing"]> = { session: null as unknown as PairingSession, sock, answer: null };
+      p.session = new PairingSession(LINK_DIR, this.identity.clientId, this.identity.keyPair, m.windowId, psk, Math.min(expiresAt, Date.now() + 5 * 60_000), {
+        ask: (req) => new Promise<boolean>((resolve) => {
+          p.answer = resolve;
+          sendLine(sock, { t: "pair-request", ...req });
+        }),
+        confirm: (deviceId, key) => this.confirmPairing(m.windowId as string, deviceId, key),
+        send: (deviceId, message) => this.sendFrameAsync(deviceId, message),
+        finish: (result) => {
+          p.answer?.(false);
+          if (this.pairing === p) this.pairing = null;
+          sendLine(sock, result.ok ? { t: "pair-done", deviceId: result.deviceId, label: result.label } : { t: "pair-failed", reason: result.reason });
+          this.print(`link: pairing ${result.ok ? `done (device ${result.deviceId})` : `ended (${result.reason})`}`);
+        },
+        log: (event, deviceId) => this.print(`link: ${event.replace(/_/g, " ")} (device ${deviceId})`),
+      });
+      psk.fill(0); // the session keeps its own copy, zeroed when it ends
+      this.pairing = p;
+      sock.once("close", () => p.session.end({ ok: false, reason: "cancelled" }));
+      return sendLine(sock, { t: "pair-ready" });
+    }
+    if (m.t === "pair-answer") {
+      if (this.pairing?.sock === sock && this.pairing.answer) {
+        const answer = this.pairing.answer;
+        this.pairing.answer = null;
+        answer(m.accept === true);
+      }
+      return;
+    }
+    if (m.t === "revoked" && typeof m.deviceId === "string" && UUIDV.test(m.deviceId)) {
+      this.channels.peerDown(m.deviceId);
+      this.print(`link: channel closed after a local revocation (device ${m.deviceId})`);
+      return sendLine(sock, { t: "ok" });
+    }
+    sendLine(sock, { t: "error" });
+  }
+
+  /** `POST /v1/pairings` with the key the instance pinned from msg1 (ADR 0004 §1). */
+  private async confirmPairing(windowId: string, deviceId: string, key: Uint8Array): Promise<void> {
+    try {
+      await relayCall(this.cfg.relayUrl, "/v1/pairings", {
+        method: "POST", token: await this.token(),
+        body: { deviceId, windowId, devicePublicKey: Buffer.from(key).toString("base64url") },
+      });
+    } catch (e) {
+      if (!(e instanceof RelayHttpError)) throw e;
+      const why: Record<string, string> = {
+        device_key_mismatch: "the phone's key is not the one it registered with the relay",
+        window_expired: "the pairing window expired",
+        window_unclaimed: "the pairing window was not claimed by this phone",
+        device_revoked: "this phone was revoked",
+        pairing_limit: "this computer has too many paired phones; revoke one first",
+        not_found: "the pairing window is gone",
+      };
+      throw new RemoteError("REJECTED", `the relay refused the pairing: ${why[e.errorCode] ?? e.errorCode}`);
+    }
+  }
+
   /** Nothing a frame does may take the link down: at worst it costs that device its channel. */
   private onFrame(buf: Buffer): void {
     if (buf.length <= PREFIX || buf.length > PREFIX + MAX_MESSAGE) return;
     try {
-      this.channels.receive(uuidOf(buf.subarray(0, PREFIX)), new Uint8Array(buf.subarray(PREFIX)));
+      const deviceId = uuidOf(buf.subarray(0, PREFIX));
+      const message = new Uint8Array(buf.subarray(PREFIX));
+      if (this.pairing?.session.owns(deviceId)) this.pairing.session.receive(deviceId, message);
+      else this.channels.receive(deviceId, message);
     } catch {
       this.print("link: a frame could not be handled (ignored)");
     }
@@ -310,6 +398,14 @@ class Link {
     const ws = this.ws;
     if (!ws || ws.readyState !== 1) return;
     ws.send(Buffer.concat([uuidBytes(deviceId), message]), { binary: true });
+  }
+
+  /** Like sendFrame, resolving once the frame is written (or rejecting if the link is not connected). */
+  private sendFrameAsync(deviceId: string, message: Uint8Array): Promise<void> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== 1) return Promise.reject(new RemoteError("UNREACHABLE", "the link is not connected"));
+    return new Promise((resolve, reject) =>
+      ws.send(Buffer.concat([uuidBytes(deviceId), message]), { binary: true }, (err) => (err ? reject(new RemoteError("UNREACHABLE", "the link lost its connection")) : resolve())));
   }
 
   /** Control text from the relay. Anything malformed (`null`, an array, a number) is ignored, never thrown. */
@@ -331,9 +427,12 @@ class Link {
   private handleControl(m: Record<string, unknown>): void {
     if (m.t === "peer" && typeof m.device === "string" && UUID.test(m.device)) {
       if (m.state === "up" && m.mode === "device") this.channels.peerUp(m.device);
-      else if (m.state === "up" && m.mode === "pair") this.print(`link: pairing request ignored (device ${m.device}; use \`clamux remote pair\`)`);
-      else if (m.state === "down") {
+      else if (m.state === "up" && m.mode === "pair") {
+        if (this.pairing) this.pairing.session.peerUp(m.device);
+        else this.print(`link: pairing request ignored (device ${m.device}; no \`clamux remote pair\` running)`);
+      } else if (m.state === "down") {
         this.channels.peerDown(m.device);
+        this.pairing?.session.peerDown(m.device);
       }
     } else if (m.t === "error") {
       this.print(`link: relay error ${safeCode(m.code)}`);

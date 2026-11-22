@@ -30,7 +30,6 @@ const LOCK_WAIT_MS = 30_000;
 const LOCK_STALE_MS = 60_000;
 
 export const sessionFile = (dir: string) => path.join(dir, "tokens.json");
-const lockFile = (dir: string) => path.join(dir, "refresh.lock");
 
 export function loadSession(dir: string): StoredSession | null {
   const s = readPrivateJson<StoredSession>(sessionFile(dir));
@@ -68,19 +67,28 @@ const queues = new Map<string, Promise<unknown>>();
  * LOCK_STALE_MS) is taken over.
  */
 export async function withSessionLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
-  const prev = queues.get(dir) ?? Promise.resolve();
-  const run = prev.catch(() => {}).then(() => withFileLock(dir, fn));
-  queues.set(dir, run);
+  return withLock(dir, "refresh.lock", fn);
+}
+
+/**
+ * The same lock for any file of the link directory: `name` is the lock file (`devices.lock` guards devices.json).
+ * Read-modify-write of a shared file goes inside it, re-reading the file first.
+ */
+export async function withLock<T>(dir: string, name: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${path.resolve(dir)}\0${name}`;
+  const prev = queues.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(() => withFileLock(dir, name, fn));
+  queues.set(key, run);
   try {
     return await run;
   } finally {
-    if (queues.get(dir) === run) queues.delete(dir);
+    if (queues.get(key) === run) queues.delete(key);
   }
 }
 
-async function withFileLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+async function withFileLock<T>(dir: string, name: string, fn: () => Promise<T>): Promise<T> {
   ensurePrivateDir(dir);
-  const file = lockFile(dir);
+  const file = path.join(dir, name);
   const tag = `${process.pid}:${crypto.randomBytes(8).toString("hex")}`;
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {

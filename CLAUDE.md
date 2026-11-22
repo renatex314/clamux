@@ -106,6 +106,18 @@ How the tests isolate themselves (copy this for new tests):
   `link status|stop` and "one link per CLAMUX_HOME" go through its control socket (`control.ts`), never a pid.
   `ws` (pinned) is imported lazily.
   `test/remote-link.test.mjs` runs a fake relay and fake devices (dist-test Noise against the published one).
+- Pairing (`src/remote/{pairing,commands}.ts`, `clamux remote pair`): refuses inside a clamux session; opens the
+  window, draws the QR (`uqr`, pinned; the psk is never printed as text) and hands window + psk to the link over the
+  control socket (starting a temporary link if none runs). The link answers IKpsk2; after the user's yes it sends
+  msg2 and waits (30 s) for the phone's first transport message `{"v":1,"ack":true}` (proof of the psk, protocol
+  v1 §4); only then `POST /v1/pairings` and the pin. No/bad ack: nothing confirmed or pinned.
+  The handshake's `destroy()` zeroes psk/ephemeral/state at the end. `devices revoke` unpins first, tells the link
+  (`revoked` on the control socket) to drop the open channel, then the relay. `instances [release]`.
+- Autostart (`src/remote/autostart.ts`, `remote enable --autostart|disable`): launchd / systemd --user / Task
+  Scheduler, named per CLAMUX_HOME. The service-manager call is a parameter: tests use the plan and a fake runner in
+  the temp HOME; never install or call `launchctl`/`systemctl`/`schtasks` from a test.
+- Control socket (`control.ts`): directory must be ours and 0700, the socket ours and not a symlink (checked by
+  client and server); long paths go to `$XDG_RUNTIME_DIR`/`os.tmpdir()`; lines over 16 KB cut the connection.
 - Doorbell (`src/remote/wake.ts`, protocol v1 §3.2, ADR 0002 §3): `startWakeListener()` is a standalone module the
   link wires in (relay custom token -> Identity Toolkit ID token -> RTDB `text/event-stream`; polling fallback after
   5 min; closes when the lease signal aborts). Firebase settings: `remote.json` `firebase.{apiKey,rtdbUrl,...}` or

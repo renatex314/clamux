@@ -10,11 +10,20 @@ export function send(sock: net.Socket, msg: Msg): void {
   if (!sock.destroyed) sock.write(JSON.stringify(msg) + "\n");
 }
 
-export function readMessages(sock: net.Socket, onMsg: (m: Msg) => void): void {
+/**
+ * Calls `onMsg` for each line. `maxLine` (characters) caps a line still waiting for its newline: a peer that sends
+ * more is cut off (the session hosts take whole prompts and file drops, so they pass no limit).
+ */
+export function readMessages(sock: net.Socket, onMsg: (m: Msg) => void, maxLine = Infinity): void {
   let buf = "";
   sock.setEncoding("utf8");
   sock.on("data", (chunk: string) => {
     buf += chunk;
+    if (buf.length > maxLine && buf.indexOf("\n") < 0) {
+      buf = "";
+      sock.destroy();
+      return;
+    }
     for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);

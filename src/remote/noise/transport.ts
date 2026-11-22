@@ -46,6 +46,13 @@ export class Transport {
     });
   }
 
+  /** Zeroes both CipherStates and breaks the channel (every later call is BROKEN). Idempotent. */
+  destroy(): void {
+    this.broken = true;
+    this.send?.destroy();
+    this.recv?.destroy();
+  }
+
   private guard<T>(fn: () => T): T {
     if (this.broken) throw new NoiseError("BROKEN", "channel failed earlier");
     try {
