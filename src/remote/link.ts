@@ -89,13 +89,16 @@ export async function runLink(opts: RunOptions = {}): Promise<number> {
   const idleMs = Math.min(IDLE_CLOSE_MS, Number(process.env.CLAMUX_TEST_LINK_IDLE_MS) || IDLE_CLOSE_MS);
   const groupEnv = Number(process.env.CLAMUX_TEST_PUSH_GROUP_MS);
   const pushGroupMs = Number.isFinite(groupEnv) && groupEnv > 0 ? groupEnv : undefined; // invalid: default; capped by Pusher
+  // Tests only, and only lower: the 5 s between remote creates would make a test suite crawl.
+  const gapEnv = Number(process.env.CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS);
+  const createIntervalMs = Number.isFinite(gapEnv) && gapEnv >= 0 && process.env.CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS !== "" ? gapEnv : undefined;
   scrubEnv();
   const identity = loadIdentity(LINK_DIR);
   if (!identity) throw new RemoteError("NOT_LOGGED_IN", "not logged in; run `clamux remote login`");
   await getAccessToken(LINK_DIR, cfg.relayUrl); // fails early with a clear message if the session is over
 
   const runId = crypto.randomUUID();
-  const link = new Link(cfg, identity, runId, print, firebase, idleMs, pushGroupMs);
+  const link = new Link(cfg, identity, runId, print, firebase, idleMs, pushGroupMs, createIntervalMs);
   // One link per CLAMUX_HOME, and how `link status|stop` reach it (control.ts).
   const control = await startControl(LINK_DIR, {
     status: () => ({ ...link.state() }),
@@ -150,6 +153,7 @@ class Link {
     private readonly firebase: FirebaseConfig | null = null,
     private readonly idleMs = IDLE_CLOSE_MS,
     private readonly pushGroupMs: number | undefined = undefined,
+    createIntervalMs: number | undefined = undefined,
   ) {
     this.channels = new Channels(LINK_DIR, identity.clientId, identity.keyPair, {
       send: (deviceId, message) => this.sendFrame(deviceId, message),
@@ -157,6 +161,7 @@ class Link {
         this.print(`link: ${event.replace(/_/g, " ")} (device ${deviceId})`);
       },
       audit: (line, deviceId) => this.print(`link: ${line} (device ${deviceId})`),
+      ...(createIntervalMs !== undefined ? { rpc: { createIntervalMs } } : {}),
     });
   }
 

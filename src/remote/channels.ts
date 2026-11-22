@@ -7,7 +7,7 @@
 import { createHandshake, prologue, transportOf, type HandshakeState, type KeyPair, type Transport } from "./noise/index.js";
 import { loadPinnedDevices, updatePinnedDevices } from "./devices.js";
 import type { Clamux } from "../client.js";
-import { RpcConnection, type RpcOptions } from "./rpc.js";
+import { RemoteCreates, RpcConnection, type RpcOptions } from "./rpc.js";
 
 type State =
   | { kind: "handshake"; hs: HandshakeState; relayUnknown: boolean }
@@ -25,7 +25,7 @@ export interface ChannelEvents {
   /** The audit line of one RPC (op, session name, outcome: never arguments such as a send's text). */
   audit?: (line: string, deviceId: string) => void;
   /** For tests: options for each channel's RPC (home, event tick). */
-  rpc?: Pick<RpcOptions, "home" | "tickMs"> & { cx?: Clamux };
+  rpc?: Pick<RpcOptions, "home" | "tickMs" | "maxRemoteSessions" | "createIntervalMs" | "now"> & { cx?: Clamux };
 }
 
 const dec = new TextDecoder();
@@ -33,6 +33,8 @@ const enc = new TextEncoder();
 
 export class Channels {
   private readonly channels = new Map<string, State>();
+  /** The remote `create`s of this link, across devices and reconnections. */
+  private readonly creates = new RemoteCreates();
 
   constructor(
     private readonly linkDir: string,
@@ -107,6 +109,7 @@ export class Channels {
         const { cx, ...rpcOpts } = this.events.rpc ?? {};
         open.rpc = new RpcConnection(cx, {
           ...rpcOpts,
+          creates: this.creates,
           // A live event goes out only while this exact channel is open; encrypt + send together keeps nonce order.
           emit: (plaintext) => {
             if (this.channels.get(deviceId) !== open) return;

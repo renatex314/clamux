@@ -111,7 +111,11 @@ How the tests isolate themselves (copy this for new tests):
   (BUSY only means that; more than 16 requests in flight on a channel get RATE).
   `press`: named keys of `PRESS_KEYS` only, ≤ 16. `create`: only `name|group|dir|agent`; `dir` absolute, no `.`/`..`
   segment, existing, realpath inside the home or the group's own dir; default the group's dir, else the home; the
-  session inherits the link's scrubbed environment (the integration test checks it). `subscribe {states, screen}`:
+  session inherits the link's scrubbed environment (the integration test checks it). At most
+  `MAX_REMOTE_SESSIONS` (20) live sessions made by the remote channel per link (kill frees; resume and rename follow
+  the count) and `MIN_CREATE_INTERVAL_MS` (5 s) between creates, else RATE; a group whose folder is a filesystem root
+  is DENIED. Remote names are `REMOTE_NAME` (first char alphanumeric); the local `validName` is unchanged.
+  `CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS` (tests; only lowers, read before the scrub). `subscribe {states, screen}`:
   one subscription (so one screen) per channel, polled every 500 ms, a screen event only when it changed; stopped by
   `unsubscribe` and whenever the channel goes away. Errors carry fixed messages (no local text). The link logs
   `rpc <op> [<session>]: ok|<code>` for actions and failures, never arguments. An action is never repeated.

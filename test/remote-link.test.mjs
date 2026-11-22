@@ -294,6 +294,7 @@ const ENV = {
   CLAMUX_NOTIFY: "1", CLAMUX_LEAK_CANARY: "must-not-reach-a-session", CLAUDECODE: "1",
   // Sessions the link creates: slow turns (BUSY tests) and their environment written to envDir.
   FAKE_WORK_MS: "2500", FAKE_ENV_DIR: path.join(tmp, "envs"),
+  CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS: "1", // the real 5 s between creates is tested on RpcConnection directly
 };
 fs.mkdirSync(ENV.FAKE_ENV_DIR);
 const outputs = [];
@@ -446,6 +447,125 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
       fs.rmSync(escape, { force: true });
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  test("create: a group whose folder is a filesystem root is refused (DENIED), also as the base of dir", async () => {
+    cx.setGroup("rootg", { dir: "/" });
+    try {
+      assert.equal((await A.rpc("create", { name: "root1", group: "rootg" })).error.code, "DENIED");
+      assert.equal((await A.rpc("create", { name: "root1", group: "rootg", dir: tmp })).error.code, "DENIED");
+      assert.equal((await A.rpc("create", { name: "root1", group: "rootg", dir: "/tmp" })).error.code, "DENIED");
+      assert.equal(cx.get("root1"), undefined);
+    } finally {
+      cx.removeGroup("rootg");
+    }
+    assert.throws(() => internals.remoteCreateDir(undefined, "/", tmp), /root/);
+  });
+
+  test("remote names start with a letter or digit (the local validName is unchanged)", async () => {
+    assert.ok(internals.REMOTE_NAME.test("a") && internals.REMOTE_NAME.test("9x_-y") && !internals.REMOTE_NAME.test("x".repeat(33)));
+    for (const bad of ["-x", "_x", "-", "_", ".x", "x y"]) {
+      assert.equal((await A.rpc("get", { name: bad })).error.code, "BAD_REQUEST", bad);
+      assert.equal((await A.rpc("create", { name: bad, dir: tmp })).error.code, "BAD_REQUEST", bad);
+      assert.equal((await A.rpc("rename", { name: "s2", to: bad })).error.code, "BAD_REQUEST", bad);
+      assert.equal((await A.rpc("create", { name: "ok1", group: bad })).error.code, "BAD_REQUEST", bad);
+    }
+    assert.ok(cx.get("s2") && !cx.get("-x"));
+  });
+
+  test("remote create limits (default constants, on RpcConnection): 20 live per instance, 5 s apart, shared by channels; kill frees, resume and rename follow", async () => {
+    assert.equal(internals.MAX_REMOTE_SESSIONS, 20);
+    assert.equal(internals.MIN_CREATE_INTERVAL_MS, 5000);
+    const home = fs.realpathSync(tmp);
+    const sessions = new Map(); // name -> {live}
+    const fakeCx = {
+      list: () => [], groups: () => [],
+      get: (n) => (sessions.has(n) ? { name: n, ...sessions.get(n) } : undefined),
+      create: async (n) => (sessions.set(n, { live: true }), { name: n, live: true }),
+      kill: async (n) => (sessions.get(n).live = false),
+      resume: async (n) => (sessions.get(n).live = true, { session: { name: n, live: true } }),
+      rename: async (n, to) => (sessions.set(to, sessions.get(n)), sessions.delete(n), { name: to, live: true }),
+    };
+    let now = 1_000_000;
+    const creates = new internals.RemoteCreates();
+    const mk = () => new internals.RpcConnection(fakeCx, { creates, now: () => now, home });
+    const one = mk();
+    const two = mk(); // another device's channel, same link
+    let id = 0;
+    const call = async (c, op, args) => JSON.parse(dec.decode((await c.handle(enc.encode(JSON.stringify({ id: ++id, op, args }))))[0]));
+    const create = (c, n) => call(c, "create", { name: n });
+    assert.equal((await create(one, "n0")).ok, true);
+    assert.equal((await create(one, "n1")).error.code, "RATE", "second create inside 5 s");
+    assert.equal((await create(two, "n1")).error.code, "RATE", "the interval is per instance, not per channel");
+    now += 4999;
+    assert.equal((await create(one, "n1")).error.code, "RATE");
+    now += 1;
+    assert.equal((await create(two, "n1")).ok, true);
+    for (let i = 2; i < 20; i++) {
+      now += 5000;
+      assert.equal((await create(i % 2 ? one : two, `n${i}`)).ok, true, `n${i}`);
+    }
+    assert.equal([...sessions.values()].filter((s) => s.live).length, 20);
+    now += 5000;
+    const over = await create(one, "n20");
+    assert.equal(over.error.code, "RATE");
+    assert.match(over.error.message, /too many sessions/);
+    assert.equal(sessions.has("n20"), false);
+    // A session made some other way does not count; killing one remote session frees a slot.
+    sessions.set("local1", { live: true });
+    assert.equal((await call(one, "kill", { name: "n3" })).ok, true);
+    now += 5000;
+    assert.equal((await create(two, "n20")).ok, true);
+    // kill + resume must not get round the cap.
+    now += 5000;
+    assert.equal((await create(one, "n21")).error.code, "RATE");
+    assert.equal((await call(one, "resume", { name: "n3" })).error.code, "RATE");
+    assert.equal(sessions.get("n3").live, false);
+    await call(one, "kill", { name: "n4" });
+    assert.equal((await call(one, "resume", { name: "n3" })).ok, true);
+    // A rename keeps counting under the new name.
+    assert.equal((await call(one, "rename", { name: "n5", to: "renamed5" })).ok, true);
+    assert.ok(creates.names.has("renamed5") && !creates.names.has("n5"));
+    now += 5000;
+    assert.equal((await create(one, "n22")).error.code, "RATE");
+    // Failures before the limits (bad dir) cost no interval.
+    const fresh = new internals.RemoteCreates();
+    const c3 = new internals.RpcConnection(fakeCx, { creates: fresh, now: () => now, home });
+    assert.equal((await call(c3, "create", { name: "z1", dir: "relative" })).error.code, "BAD_REQUEST");
+    assert.equal((await create(c3, "z1")).ok, true);
+  });
+
+  test("the create count is one per link: a second device's channel shares it (Channels)", async () => {
+    const dir = path.join(tmp, "chan-share");
+    const devs = [crypto.randomUUID(), crypto.randomUUID()].map((id) => ({ id, kp: noise.generateKeyPair() }));
+    internals.savePinnedDevices(dir, devs.map((d) => ({ deviceId: d.id, publicKey: d.kp.publicKey })));
+    const made = new Set();
+    const fakeCx = {
+      list: () => [], groups: () => [], get: (n) => (made.has(n) ? { name: n, live: true } : undefined),
+      create: async (n) => (made.add(n), { name: n, live: true }),
+    };
+    const out = new Map();
+    const ch = new internals.Channels(dir, identity.clientId, identity.keyPair, {
+      send: (id, m) => (out.get(id) ?? out.set(id, []).get(id)).push(m), log: () => {},
+      rpc: { cx: fakeCx, home: fs.realpathSync(tmp), maxRemoteSessions: 1, createIntervalMs: 0 },
+    });
+    const open = (d) => {
+      ch.peerUp(d.id);
+      const hs = noise.createHandshake({ pattern: "KK", initiator: true, prologue: noise.prologue("kk", identity.clientId, d.id), s: d.kp, rs: identity.keyPair.publicKey });
+      ch.receive(d.id, hs.writeMessage(enc.encode(JSON.stringify({ v: 1 }))));
+      hs.readMessage(out.get(d.id).shift());
+      d.t = noise.transportOf(hs);
+    };
+    const call = async (d, rid, n) => {
+      ch.receive(d.id, d.t.encrypt(enc.encode(JSON.stringify({ id: rid, op: "create", args: { name: n } }))));
+      await until(() => out.get(d.id).length > 0, 2000, "a reply");
+      return JSON.parse(dec.decode(d.t.decrypt(out.get(d.id).shift())));
+    };
+    devs.forEach(open);
+    assert.equal((await call(devs[0], 1, "share1")).ok, true);
+    const second = await call(devs[1], 1, "share2");
+    assert.equal(second.error?.code, "RATE", "the other device's create counts against the same cap");
+    assert.equal(made.has("share2"), false);
   });
 
   test("create: the new session runs in a clean environment (no CLAMUX_* of the link or of a parent session)", async () => {

@@ -24,6 +24,10 @@ export const MAX_PLAINTEXT = 60_000;
 export const MAX_SEND_CHARS = 16_000;
 /** Most keys in one `press`. */
 export const MAX_PRESS_KEYS = 16;
+/** Most live sessions the remote channel may have created, per instance (above that: RATE). */
+export const MAX_REMOTE_SESSIONS = 20;
+/** Least time between two remote `create`s, per instance (sooner: RATE). */
+export const MIN_CREATE_INTERVAL_MS = 5_000;
 /** Live events: how often states and the subscribed screen are looked at; at most one `screen` event per tick. */
 export const EVENT_TICK_MS = 500;
 
@@ -39,7 +43,10 @@ export const PRESS_KEYS = [
   "1", "2", "3", "4", "5", "6", "7", "8", "9",
 ] as const;
 
-const name = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
+// Remote names start with a letter or digit (a leading "-" or "_" is never a new name from the phone). The local
+// `validName` stays as it is: it also accepts names that already exist.
+export const REMOTE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+const name = z.string().regex(REMOTE_NAME);
 const OPS = {
   list: z.strictObject({}),
   groups: z.strictObject({}),
@@ -134,6 +141,8 @@ const inside = (child: string, parent: string) => child === parent || child.star
 export function remoteCreateDir(dir: string | undefined, groupDir: string | undefined, home = os.homedir()): string {
   const homeReal = realDir(home);
   const groupReal = groupDir && path.isAbsolute(groupDir) ? realDir(groupDir) : null;
+  // A group whose folder is a filesystem root ("/", "C:\\") would make the whole disk a valid base: never.
+  if (groupReal && path.parse(groupReal).root === groupReal) throw new RpcFail("DENIED", "that group's folder is a filesystem root");
   if (dir === undefined) {
     const d = groupReal ?? homeReal;
     if (!d) throw new RpcFail("BAD_REQUEST", "no directory to start in");
@@ -149,7 +158,23 @@ export function remoteCreateDir(dir: string | undefined, groupDir: string | unde
   return real;
 }
 
+/**
+ * What the remote channel has created, shared by every channel of one link (one per instance): the sessions it made
+ * (by name, followed through `rename`) and when it last started a `create`. In memory: a restart of the link starts
+ * a new count.
+ */
+export class RemoteCreates {
+  readonly names = new Set<string>();
+  lastAt = 0;
+}
+
 export interface RpcOptions {
+  /** Shared by the channels of a link; without it (a bare RpcConnection) creates are not limited. */
+  creates?: RemoteCreates;
+  /** Lower the limits (tests and the link's test knobs; never raised above MAX_REMOTE_SESSIONS / MIN_CREATE_INTERVAL_MS). */
+  maxRemoteSessions?: number;
+  createIntervalMs?: number;
+  now?: () => number;
   /** A live event for the device (the channel encrypts and sends it, if it is still open). */
   emit?: (plaintext: Uint8Array) => void;
   /** Audit log: metadata only. */
@@ -271,10 +296,12 @@ export class RpcConnection {
         const g = a.group !== undefined ? groups.find((x) => x.name === a.group) : undefined;
         if (a.group !== undefined && !g) throw new RpcFail("NOT_FOUND", "no such group");
         const dir = remoteCreateDir(a.dir, g?.dir, this.o.home);
+        this.checkCreateRate();
         // Only name/group/dir/agent: the group's defaults (agent, args, account, notify) apply as for a local create.
         const s = await cx.create(a.name as string, {
           dir, ...(a.group !== undefined ? { group: a.group } : {}), ...(a.agent !== undefined ? { agent: a.agent } : {}),
         });
+        this.o.creates?.names.add(s.name);
         return sessionView(s);
       }
       case "kill":
@@ -282,9 +309,15 @@ export class RpcConnection {
         await cx.kill(a.name as string);
         return {};
       case "resume":
+        // A remote-created session coming back counts again (kill + resume must not get round the cap).
+        if (this.o.creates?.names.has(a.name as string)) this.checkCap(a.name as string);
         return sessionView((await cx.resume(a.name as string)).session);
-      case "rename":
-        return sessionView(await cx.rename(a.name as string, a.to as string));
+      case "rename": {
+        const s = await cx.rename(a.name as string, a.to as string);
+        const c = this.o.creates;
+        if (c?.names.delete(a.name as string)) c.names.add(s.name);
+        return sessionView(s);
+      }
       case "subscribe": {
         if (a.screen) must(a.screen);
         // One subscription per channel, so at most one screen: a new subscribe replaces the old one.
@@ -300,6 +333,36 @@ export class RpcConnection {
         this.stopEvents();
         return {};
     }
+  }
+
+  /** Live sessions the remote channel made (names of sessions that no longer exist are forgotten). */
+  private liveRemote(): number {
+    const c = this.o.creates as RemoteCreates;
+    let n = 0;
+    for (const nm of [...c.names]) {
+      const s = this.cx.get(nm);
+      if (!s) c.names.delete(nm);
+      else if (s.live) n++;
+    }
+    return n;
+  }
+
+  private checkCap(except?: string): void {
+    if (!this.o.creates) return;
+    const max = Math.min(MAX_REMOTE_SESSIONS, this.o.maxRemoteSessions ?? MAX_REMOTE_SESSIONS);
+    const live = this.liveRemote() - (except !== undefined && this.cx.get(except)?.live ? 1 : 0);
+    if (live >= max) throw new RpcFail("RATE", "too many sessions created from the phone; close one first");
+  }
+
+  /** The limits on a remote `create`: at most MAX_REMOTE_SESSIONS alive, at least MIN_CREATE_INTERVAL_MS apart. */
+  private checkCreateRate(): void {
+    const c = this.o.creates;
+    if (!c) return;
+    this.checkCap();
+    const now = (this.o.now ?? Date.now)();
+    const gap = Math.min(MIN_CREATE_INTERVAL_MS, this.o.createIntervalMs ?? MIN_CREATE_INTERVAL_MS);
+    if (now - c.lastAt < gap) throw new RpcFail("RATE", "creating sessions too fast; wait a few seconds");
+    c.lastAt = now; // set before the create starts: a failing create costs its interval too
   }
 
   // -- live events --

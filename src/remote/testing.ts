@@ -10,7 +10,7 @@ export { RemoteError } from "./errors.js";
 export { REFRESH_TIMEOUT_MS } from "./relay.js";
 export { loadOrCreateIdentity } from "./identity.js";
 export { savePinnedDevices } from "./devices.js";
-export { encodeReply, MAX_PLAINTEXT, MAX_SEND_CHARS, MAX_PRESS_KEYS, PRESS_KEYS, normalizeSendText, remoteCreateDir, RpcConnection } from "./rpc.js";
+export { MAX_REMOTE_SESSIONS, MIN_CREATE_INTERVAL_MS, REMOTE_NAME, RemoteCreates, encodeReply, MAX_PLAINTEXT, MAX_SEND_CHARS, MAX_PRESS_KEYS, PRESS_KEYS, normalizeSendText, remoteCreateDir, RpcConnection } from "./rpc.js";
 export { scrubEnv } from "./link.js";
 export { counterOf, SseParser, startWakeListener, WAKE_TIMING } from "./wake.js";
 export { loadFirebaseConfig } from "./config.js";
