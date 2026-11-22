@@ -106,6 +106,13 @@ How the tests isolate themselves (copy this for new tests):
   `link status|stop` and "one link per CLAMUX_HOME" go through its control socket (`control.ts`), never a pid.
   `ws` (pinned) is imported lazily.
   `test/remote-link.test.mjs` runs a fake relay and fake devices (dist-test Noise against the published one).
+- Doorbell (`src/remote/wake.ts`, protocol v1 §3.2, ADR 0002 §3): `startWakeListener()` is a standalone module the
+  link wires in (relay custom token -> Identity Toolkit ID token -> RTDB `text/event-stream`; polling fallback after
+  5 min; closes when the lease signal aborts). Firebase settings: `remote.json` `firebase.{apiKey,rtdbUrl,...}` or
+  `CLAMUX_FIREBASE_{API_KEY,RTDB_URL,RTDB_NS,IDENTITY_URL,SECURETOKEN_URL}` (`loadFirebaseConfig`). Tokens stay in
+  memory (the Firebase refresh token is never persisted) and the stream URL (`?auth=`) is never logged.
+  `test/remote-wake.test.mjs` uses fake relay/Auth/RTDB servers; `test/remote-wake-emu.test.mjs` runs against the
+  Firebase Emulator from clamux-back (`scripts/emu.sh exec ...`, see the file header) and is skipped otherwise.
 
 ## Known flaky test
 

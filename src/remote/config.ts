@@ -23,6 +23,7 @@ export interface RemoteConfig {
 interface FileConfig {
   relayUrl?: string;
   google?: Partial<RemoteConfig["google"]>;
+  firebase?: Partial<Omit<FirebaseConfig, "warnings">>;
 }
 
 const GOOGLE = {
@@ -97,5 +98,65 @@ export function loadRemoteConfig(env: NodeJS.ProcessEnv = process.env, file = RE
     relayUrl: checkUrl(relayUrl, "the relay URL"),
     google: { clientId, ...(clientSecret ? { clientSecret } : {}), authUrl, tokenUrl },
     warnings: [...new Set(warnings)],
+  };
+}
+
+/**
+ * The doorbell's Firebase endpoints (ADR 0002 §3: REST only, no Firebase SDK). The Web API key is not a secret (it
+ * only names the project), but it and the database URL still come from config, like the relay URL. The Auth URLs
+ * default to Google's; tests and the emulator point them elsewhere (e.g. `http://127.0.0.1:9199/identitytoolkit.googleapis.com`).
+ */
+export interface FirebaseConfig {
+  apiKey: string;
+  /** `https://<db>.firebaseio.com` (or `.firebasedatabase.app`); plain http only on this machine. */
+  rtdbUrl: string;
+  /** Emulator only: the database namespace (`?ns=`), e.g. `demo-clamux-default-rtdb`. */
+  rtdbNamespace?: string;
+  identityToolkitUrl: string;
+  secureTokenUrl: string;
+  warnings: string[];
+}
+
+const FIREBASE_AUTH = {
+  identityToolkitUrl: "https://identitytoolkit.googleapis.com",
+  secureTokenUrl: "https://securetoken.googleapis.com",
+};
+
+export function loadFirebaseConfig(env: NodeJS.ProcessEnv = process.env, file = REMOTE_CONFIG): FirebaseConfig {
+  const f = readFileConfig(file).firebase ?? {};
+  const pick = (envName: string, fromFile: unknown) =>
+    env[envName] ? env[envName] : typeof fromFile === "string" && fromFile ? fromFile : undefined;
+  const apiKey = pick("CLAMUX_FIREBASE_API_KEY", f.apiKey);
+  const rtdbUrl = pick("CLAMUX_FIREBASE_RTDB_URL", f.rtdbUrl);
+  if (!apiKey || !rtdbUrl) {
+    throw new RemoteError(
+      "NOT_CONFIGURED",
+      `the doorbell is not configured: set "firebase.apiKey" and "firebase.rtdbUrl" in ${file} ` +
+        "(or CLAMUX_FIREBASE_API_KEY and CLAMUX_FIREBASE_RTDB_URL)",
+    );
+  }
+  // Both go into URLs: keep them to the characters they really have.
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(apiKey)) throw new RemoteError("NOT_CONFIGURED", "the Firebase API key is not valid");
+  const ns = pick("CLAMUX_FIREBASE_RTDB_NS", f.rtdbNamespace);
+  if (ns !== undefined && !/^[a-z0-9-]{1,64}$/.test(ns)) throw new RemoteError("NOT_CONFIGURED", "the RTDB namespace is not valid");
+  const identityToolkitUrl = checkUrl(
+    pick("CLAMUX_FIREBASE_IDENTITY_URL", f.identityToolkitUrl) ?? FIREBASE_AUTH.identityToolkitUrl,
+    "the Firebase Identity Toolkit URL",
+  );
+  const secureTokenUrl = checkUrl(
+    pick("CLAMUX_FIREBASE_SECURETOKEN_URL", f.secureTokenUrl) ?? FIREBASE_AUTH.secureTokenUrl,
+    "the Firebase Secure Token URL",
+  );
+  const warnings: string[] = [];
+  if (identityToolkitUrl !== FIREBASE_AUTH.identityToolkitUrl || secureTokenUrl !== FIREBASE_AUTH.secureTokenUrl) {
+    warnings.push("the doorbell signs in through a non-default Firebase Auth endpoint, not Google's");
+  }
+  return {
+    apiKey,
+    rtdbUrl: checkUrl(rtdbUrl, "the Firebase RTDB URL"),
+    ...(ns ? { rtdbNamespace: ns } : {}),
+    identityToolkitUrl,
+    secureTokenUrl,
+    warnings,
   };
 }

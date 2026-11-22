@@ -12,3 +12,5 @@ export { loadOrCreateIdentity } from "./identity.js";
 export { savePinnedDevices } from "./devices.js";
 export { encodeReply, MAX_PLAINTEXT } from "./rpc.js";
 export { scrubEnv } from "./link.js";
+export { counterOf, SseParser, startWakeListener, WAKE_TIMING } from "./wake.js";
+export { loadFirebaseConfig } from "./config.js";
