@@ -140,7 +140,11 @@ export class PairingSession {
       if (this.done) return;
       await this.hooks.confirm(req.deviceId, devicePublicKey);
       await updatePinnedDevices(this.linkDir, (devices) => {
-        devices.set(req.deviceId, { deviceId: req.deviceId, publicKey: Uint8Array.from(devicePublicKey), label: req.label, pairedAt: new Date().toISOString() });
+        const before = devices.get(req.deviceId)?.pushSeq; // a re-pairing keeps the push counter going up
+        devices.set(req.deviceId, {
+          deviceId: req.deviceId, publicKey: Uint8Array.from(devicePublicKey), label: req.label, pairedAt: new Date().toISOString(),
+          ...(before ? { pushSeq: before } : {}),
+        });
       });
       this.end({ ok: true, deviceId: req.deviceId, label: req.label });
     } catch (e) {

@@ -66,14 +66,21 @@ export async function relayCall(relayUrl: string, path: string, init: CallInit):
     throw new RelayNetworkError(new URL(relayUrl).host);
   }
   let json: unknown = null;
-  if (r.status !== 204) {
+  let text: string;
+  try {
+    text = await r.text();
+  } catch {
+    // a body cut off mid-way is a lost answer too
+    throw new RelayNetworkError(new URL(relayUrl).host);
+  }
+  if (text !== "") {
     try {
-      json = await r.json();
+      json = JSON.parse(text);
     } catch {
-      // a body cut off mid-way is a lost answer too
-      if (r.status < 400) throw new RelayNetworkError(new URL(relayUrl).host);
+      if (r.status < 400) throw new RelayNetworkError(new URL(relayUrl).host); // half a JSON body
     }
   }
+  // An empty body (204, the push's 202) is a complete answer.
   if (r.status >= 400) {
     const body = json && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : {};
     const code = "error" in body ? safeCode(body.error) : "unknown";

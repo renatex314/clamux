@@ -17,7 +17,8 @@
  *
  * Secrets: the custom token, the ID token and the Firebase refresh token stay in memory only (the refresh token is
  * never persisted: ADR 0002 §3) and are never logged; neither is the stream URL, which carries the ID token. Log
- * lines are fixed text plus sanitized codes. Every request has `redirect: "error"` and a timeout.
+ * lines are fixed text plus sanitized codes. Every request has `redirect: "error"` and a timeout, except the stream
+ * itself, which follows at most 2 redirects by hand, and only to another Firebase RTDB host (`streamRedirect`).
  */
 import type { FirebaseConfig } from "./config.js";
 import { RemoteError } from "./errors.js";
@@ -45,6 +46,10 @@ export interface WakeTiming {
   stableAfterMs: number;
   /** Wait after the relay says `no_lease` (the link re-acquires the lease meanwhile). */
   noLeaseRetryMs: number;
+  /** At most one new custom token per this interval after drops (a flapping network must not drain the ~20/h). */
+  minDropMintIntervalMs: number;
+  /** At most one "malformed event" log line per this interval. */
+  malformedLogIntervalMs: number;
 }
 
 export const WAKE_TIMING: WakeTiming = {
@@ -61,7 +66,39 @@ export const WAKE_TIMING: WakeTiming = {
   backoffMaxMs: 5 * 60_000,
   stableAfterMs: 30_000,
   noLeaseRetryMs: 30_000,
+  minDropMintIntervalMs: 3 * 60_000,
+  malformedLogIntervalMs: 60_000,
 };
+
+/** The RTDB's own hosts (protocol v1 §3.2). */
+export const RTDB_HOST_SUFFIXES = [".firebaseio.com", ".firebasedatabase.app"] as const;
+export const isRtdbHost = (hostname: string): boolean => {
+  const h = hostname.toLowerCase();
+  return RTDB_HOST_SUFFIXES.some((s) => h.endsWith(s) && h.length > s.length);
+};
+/** Redirects the stream may follow, in a row. */
+export const MAX_STREAM_REDIRECTS = 2;
+
+/**
+ * Where a redirect of the doorbell stream may go (the RTDB moves databases between servers with a 307): the next URL,
+ * or null to refuse it. Rules: only 307/302; a Location that parses; https only; the host must be an RTDB host
+ * (`*.firebaseio.com`, `*.firebasedatabase.app`, on the parsed, lowercased hostname); only its origin is used, with
+ * our own path and query (the `auth` token goes only where we put it). The hop limit and "log only `redirected`"
+ * are the caller's; every other request keeps `redirect: "error"`.
+ */
+export function streamRedirect(status: number, location: string | null, current: URL): URL | null {
+  if (status !== 307 && status !== 302) return null;
+  if (!location) return null;
+  let target: URL;
+  try {
+    target = new URL(location, current);
+  } catch {
+    return null;
+  }
+  if (target.protocol !== "https:") return null;
+  if (!isRtdbHost(target.hostname)) return null;
+  return new URL(`${current.pathname}${current.search}`, target.origin);
+}
 
 export interface WakeOptions {
   relayUrl: string;
@@ -268,6 +305,30 @@ const tokenString = (v: unknown): string => {
   return v;
 };
 
+/**
+ * GET the event stream, following at most MAX_STREAM_REDIRECTS redirects under `streamRedirect`'s rules (log line:
+ * only "redirected"). `fetchFn` is for tests.
+ */
+export async function openEventStream(
+  url: URL, signal: AbortSignal, log: (line: string) => void, fetchFn: typeof fetch = fetch,
+): Promise<{ ok: true; res: Response } | { ok: false; why: string }> {
+  let target = url;
+  for (let hop = 0; ; hop++) {
+    let res: Response;
+    try {
+      res = await fetchFn(target, { headers: { accept: "text/event-stream", "cache-control": "no-cache" }, redirect: "manual", signal });
+    } catch {
+      return { ok: false, why: "no answer" };
+    }
+    if (res.status < 300 || res.status >= 400) return { ok: true, res };
+    await res.body?.cancel().catch(() => {});
+    const next = hop < MAX_STREAM_REDIRECTS ? streamRedirect(res.status, res.headers.get("location"), target) : null;
+    if (!next) return { ok: false, why: `redirect refused (HTTP ${res.status})` };
+    log("wake: redirected"); // never the location: the URL carries the ID token
+    target = next;
+  }
+}
+
 // ---- the listener ----
 
 interface Credential {
@@ -289,6 +350,9 @@ class Listener implements WakeListener {
   private lastN: number | null;
   /** When the last "start"/"renew" custom token was minted (the hourly limit; drops do not count). */
   private lastRenewMint: number | null = null;
+  /** When any custom token was last minted (drops wait minDropMintIntervalMs after it). */
+  private lastMint: number | null = null;
+  private lastMalformedLog = 0;
   private minted = 0;
   private streaming = false;
   private polling = false;
@@ -454,6 +518,14 @@ class Listener implements WakeListener {
       }
     }
     this.cred = null;
+    if (reason === "drop" && this.lastMint !== null) {
+      const wait = this.lastMint + this.t.minDropMintIntervalMs - Date.now();
+      if (wait > 0) {
+        this.log(`wake: next token allowed in ${Math.ceil(wait / 1000)} s`);
+        await this.sleep(wait);
+        if (this.stopped) return null;
+      }
+    }
     if (reason !== "drop" && this.lastRenewMint !== null) {
       const wait = this.lastRenewMint + this.t.minRenewIntervalMs - Date.now();
       if (wait > 0) {
@@ -463,6 +535,7 @@ class Listener implements WakeListener {
       }
     }
     const fresh = await this.mint();
+    this.lastMint = Date.now();
     if (reason !== "drop") this.lastRenewMint = Date.now();
     return (this.cred = fresh);
   }
@@ -514,16 +587,9 @@ class Listener implements WakeListener {
       return { reason, uptimeMs: live ? Date.now() - opened : 0 };
     };
     try {
-      let res: Response;
-      try {
-        res = await fetch(url, {
-          headers: { accept: "text/event-stream", "cache-control": "no-cache" },
-          redirect: "error",
-          signal: ctl.signal,
-        });
-      } catch {
-        return end("drop", "no answer");
-      }
+      const opened2 = await openEventStream(new URL(url), ctl.signal, (l) => this.log(l));
+      if (!opened2.ok) return end("drop", opened2.why);
+      const res = opened2.res;
       if (res.status === 401 || res.status === 403) {
         await res.body?.cancel().catch(() => {});
         return end("renew", `HTTP ${res.status}`);
@@ -567,7 +633,10 @@ class Listener implements WakeListener {
               try {
                 n = counterOf(ev.event, ev.data);
               } catch {
-                this.log(`wake: ignored a malformed ${ev.event} event`);
+                if (Date.now() - this.lastMalformedLog >= this.t.malformedLogIntervalMs) {
+                  this.lastMalformedLog = Date.now();
+                  this.log(`wake: ignored a malformed ${ev.event} event`);
+                }
                 break;
               }
               if (!live && ev.event === "put") {

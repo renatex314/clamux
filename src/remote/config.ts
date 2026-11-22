@@ -122,6 +122,23 @@ const FIREBASE_AUTH = {
   secureTokenUrl: "https://securetoken.googleapis.com",
 };
 
+/**
+ * The RTDB origin: https on a Firebase RTDB host (`*.firebaseio.com`, `*.firebasedatabase.app`), or plain http on
+ * this machine only for the emulator (recognized by its `?ns=` namespace). No path.
+ */
+function checkRtdbUrl(value: string, namespace: string | undefined): string {
+  const url = checkUrl(value, "the Firebase RTDB URL");
+  const u = new URL(url);
+  const h = u.hostname.toLowerCase();
+  const rtdb = [".firebaseio.com", ".firebasedatabase.app"].some((s) => h.endsWith(s) && h.length > s.length);
+  const emulator = u.protocol === "http:" && namespace !== undefined;
+  if (!(u.protocol === "https:" && rtdb) && !emulator) {
+    throw new RemoteError("NOT_CONFIGURED", "the Firebase RTDB URL must be https://<db>.firebaseio.com or .firebasedatabase.app (http only for the local emulator, with a namespace)");
+  }
+  if (u.pathname !== "/" && u.pathname !== "") throw new RemoteError("NOT_CONFIGURED", "the Firebase RTDB URL must not have a path");
+  return url;
+}
+
 export function loadFirebaseConfig(env: NodeJS.ProcessEnv = process.env, file = REMOTE_CONFIG): FirebaseConfig {
   const f = readFileConfig(file).firebase ?? {};
   const pick = (envName: string, fromFile: unknown) =>
@@ -153,7 +170,7 @@ export function loadFirebaseConfig(env: NodeJS.ProcessEnv = process.env, file = 
   }
   return {
     apiKey,
-    rtdbUrl: checkUrl(rtdbUrl, "the Firebase RTDB URL"),
+    rtdbUrl: checkRtdbUrl(rtdbUrl, ns),
     ...(ns ? { rtdbNamespace: ns } : {}),
     identityToolkitUrl,
     secureTokenUrl,

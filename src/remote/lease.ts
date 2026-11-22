@@ -14,7 +14,7 @@ export interface Lease {
 /** Why the relay would not give us the lease, in words for the user, plus what the link should do. */
 export class LeaseError extends RemoteError {
   constructor(
-    readonly reason: "held_by_other_run" | "takeover_limit" | "run_blocked" | "instance_limit" | "no_lease" | "plan_changed" | "other",
+    readonly reason: "held_by_other_run" | "takeover_limit" | "run_blocked" | "instance_limit" | "no_lease" | "plan_changed" | "no_entitlement" | "other",
     message: string,
     /** For instance_limit: retry later (the link keeps waiting); everything else stops the link. */
     readonly retryAfterSeconds: number | null = null,
@@ -57,6 +57,8 @@ export function explainLeaseError(e: unknown): never {
         300,
       );
     }
+    case "no_entitlement": // protocol v1 §0.1: no subscription; wait (no hammering) and retry after a refresh
+      throw new LeaseError("no_entitlement", "a subscription is needed for remote access: run `clamux remote subscribe`; trying again in 15 min", 900);
     case "plan_changed": // the caller refreshes the access token and tries once more
       throw new LeaseError("plan_changed", "the plan changed; the access token must be renewed");
     case "no_lease":

@@ -1,0 +1,188 @@
+/**
+ * Encrypted pushes (protocol v1 §6/§6.1, m3-push-cli): when a session finishes a turn (working -> idle) or asks
+ * for permission (-> waiting), every paired device that is not connected right now gets a Noise_K message (prologue
+ * `push || instance || device`, sealed for the device's pinned static key) through `POST /v1/push {device, c,
+ * runId}`; the relay hands it to FCM as data-only, unable to read it.
+ *
+ * `seq` = max(last + 1, now in ms) per device, allocated and persisted in devices.json under its lock *before*
+ * sending, so it never goes back (not after a crash, not after a re-pairing). A device with an open KK channel is
+ * skipped: the app is open and sees the change live.
+ */
+import { Clamux } from "../client.js";
+import type { SessionState } from "../client.js";
+import { loadPinnedDevices, updatePinnedDevices } from "./devices.js";
+import { RemoteError } from "./errors.js";
+import { prologue, sealOneWay, type KeyPair } from "./noise/index.js";
+import { RelayHttpError, relayCall } from "./relay.js";
+
+/** Plaintext is padded with spaces to exactly this (protocol v1 §6). */
+export const PUSH_PLAINTEXT = 256;
+
+export type PushKind = "done" | "waiting";
+
+/** The padded plaintext; the session name is cut (never the structure) when the whole does not fit. */
+export function pushPlaintext(seq: number, ts: number, kind: PushKind, session: string, group: string | null): Uint8Array {
+  const enc = new TextEncoder();
+  for (let name = session; ; name = name.slice(0, -1)) {
+    const bytes = enc.encode(JSON.stringify({ v: 1, seq, ts, kind, session: name, group }));
+    if (bytes.length <= PUSH_PLAINTEXT) {
+      const out = new Uint8Array(PUSH_PLAINTEXT).fill(0x20);
+      out.set(bytes);
+      return out;
+    }
+    if (name.length === 0) throw new RemoteError("INVALID", "push payload does not fit");
+  }
+}
+
+/** A transition the phone should hear about, or null. */
+export function pushKind(from: SessionState | undefined, to: SessionState): PushKind | null {
+  if (from === "working" && to === "idle") return "done";
+  if (to === "waiting" && from !== "waiting" && from !== undefined) return "waiting";
+  return null;
+}
+
+export interface PusherOptions {
+  linkDir: string;
+  relayUrl: string;
+  instanceId: string;
+  staticKey: KeyPair;
+  runId: string;
+  getAccessToken: (force?: boolean) => Promise<string>;
+  /** True while the device has an open KK channel (then no push). */
+  isConnected: (deviceId: string) => boolean;
+  /** The relay said `no_lease`: the link should re-acquire. */
+  onNoLease: () => void;
+  log: (line: string) => void;
+  signal: AbortSignal;
+  /** For tests: the session source (default: this tree's SDK). */
+  clamux?: Clamux;
+  pollMs?: number;
+}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => (clearTimeout(t), resolve()), { once: true });
+  });
+
+export class Pusher {
+  /** Per device: no push before this time (Retry-After of a 429). */
+  private readonly pausedUntil = new Map<string, number>();
+  /** One chain per device keeps its pushes in seq order. */
+  private readonly queues = new Map<string, Promise<void>>();
+  private noEntitlementLogged = false;
+
+  constructor(private readonly o: PusherOptions) {}
+
+  /**
+   * Watches the sessions until the signal aborts. Not `watch()`: comparing states every poll misses a turn that
+   * starts and ends between two polls (idle -> working -> idle). Each status also says when its state began, so a
+   * session that is idle again with a newer start finished a turn even if "working" was never seen.
+   */
+  async run(): Promise<void> {
+    const cx = this.o.clamux ?? new Clamux();
+    const pollMs = this.o.pollMs ?? 500;
+    let prev = new Map<string, { state: SessionState; since: number }>();
+    let first = true;
+    while (!this.o.signal.aborted) {
+      try {
+        const now = Date.now();
+        const next = new Map<string, { state: SessionState; since: number }>();
+        for (const s of cx.list()) {
+          const cur = { state: s.state, since: now - s.ageS * 1000 };
+          next.set(s.name, cur);
+          const p = prev.get(s.name);
+          if (first || !p) continue;
+          let kind = pushKind(p.state, cur.state);
+          // Same state, but it began again (> 250 ms later: the age is computed from the clock at each poll).
+          if (!kind && p.state === cur.state && cur.since - p.since > 250) {
+            if (cur.state === "idle") kind = "done";
+            else if (cur.state === "waiting") kind = "waiting";
+          }
+          if (kind) this.notify(kind, s.name, s.group ?? null);
+        }
+        prev = next;
+        first = false;
+      } catch {
+        // a status file being rewritten: next poll
+      }
+      await sleep(pollMs, this.o.signal);
+    }
+  }
+
+  /** Queues one push per paired, not connected device. */
+  notify(kind: PushKind, session: string, group: string | null): void {
+    void Promise.resolve()
+      .then(() => [...loadPinnedDevices(this.o.linkDir).keys()])
+      .then((ids) => {
+        for (const id of ids) {
+          if (this.o.isConnected(id)) continue;
+          const prev = this.queues.get(id) ?? Promise.resolve();
+          const next = prev.then(() => this.sendOne(id, kind, session, group)).catch(() => {});
+          this.queues.set(id, next);
+        }
+      })
+      .catch(() => this.o.log("link: push skipped (devices.json unreadable)"));
+  }
+
+  private async sendOne(deviceId: string, kind: PushKind, session: string, group: string | null): Promise<void> {
+    if (this.o.signal.aborted) return;
+    if ((this.pausedUntil.get(deviceId) ?? 0) > Date.now()) return; // rate-limited: this one is dropped
+    // Allocate seq under the devices.json lock and persist it before sending: it never repeats or goes back.
+    const alloc = await updatePinnedDevices(this.o.linkDir, (devices) => {
+      const d = devices.get(deviceId);
+      if (!d) return null; // revoked meanwhile
+      const seq = Math.max((d.pushSeq ?? 0) + 1, Date.now());
+      d.pushSeq = seq;
+      return { seq, publicKey: d.publicKey };
+    });
+    if (!alloc) return;
+    const plaintext = pushPlaintext(alloc.seq, Math.floor(Date.now() / 1000), kind, session, group);
+    const c = Buffer.from(
+      sealOneWay({ prologue: prologue("push", this.o.instanceId, deviceId), s: this.o.staticKey, rs: alloc.publicKey }, plaintext),
+    ).toString("base64url");
+
+    for (let attempt = 0, forced = false; attempt < 4 && !this.o.signal.aborted; attempt++) {
+      try {
+        await relayCall(this.o.relayUrl, "/v1/push", {
+          method: "POST", token: await this.o.getAccessToken(forced), body: { device: deviceId, c, runId: this.o.runId },
+        });
+        this.o.log(`link: push sent (${kind}, device ${deviceId})`);
+        return;
+      } catch (e) {
+        if (!(e instanceof RelayHttpError)) {
+          if (e instanceof RemoteError && e.code === "UNREACHABLE") { await sleep(2000 * 2 ** attempt, this.o.signal); continue; }
+          return;
+        }
+        switch (e.status === 401 ? "unauthorized" : e.errorCode) {
+          case "unauthorized":
+            if (forced) return; // revoked: the link's own checks stop it
+            forced = true;
+            continue;
+          case "no_fcm_token":
+            return this.o.log(`link: push skipped (device ${deviceId} has notifications off)`); // until the next one
+          case "rate_limited":
+            this.pausedUntil.set(deviceId, Date.now() + Math.min(3_600_000, (e.retryAfterSeconds ?? 60) * 1000));
+            return this.o.log(`link: push rate-limited (device ${deviceId}); paused`);
+          case "no_lease":
+            this.o.onNoLease();
+            return;
+          case "no_entitlement":
+            if (!this.noEntitlementLogged) this.o.log("link: pushes need a subscription (`clamux remote subscribe`)");
+            this.noEntitlementLogged = true;
+            return;
+          case "not_found":
+            // Not paired with this instance on the relay any more (protocol v1 §6.1): unpin here too.
+            await updatePinnedDevices(this.o.linkDir, (devices) => devices.delete(deviceId)).catch(() => {});
+            return this.o.log(`link: device ${deviceId} is no longer paired on the relay; removed here`);
+          case "push_unavailable":
+            await sleep(2000 * 2 ** attempt, this.o.signal);
+            continue;
+          default:
+            return this.o.log(`link: push refused (${e.errorCode})`);
+        }
+      }
+    }
+  }
+}

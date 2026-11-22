@@ -19,3 +19,6 @@ export { pairingUrl, PAIR_IN_SESSION_MESSAGE } from "./commands.js";
 export { fingerprint } from "./pairing.js";
 export { checkEndpoint, controlEndpoint } from "./control.js";
 export { loadPinnedDevices, updatePinnedDevices } from "./devices.js";
+export { isRtdbHost, MAX_STREAM_REDIRECTS, openEventStream, streamRedirect } from "./wake.js";
+export { pushKind, pushPlaintext, PUSH_PLAINTEXT } from "./push.js";
+export { Pusher } from "./push.js";

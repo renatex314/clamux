@@ -15,11 +15,13 @@ export interface PinnedDevice {
   publicKey: Uint8Array;
   label?: string;
   pairedAt?: string;
+  /** Last push `seq` sent to this device (protocol v1 §6: never goes back). */
+  pushSeq?: number;
 }
 
 interface DevicesFile {
   v: 1;
-  devices: { deviceId: string; publicKey: string; label?: string; pairedAt?: string }[];
+  devices: { deviceId: string; publicKey: string; label?: string; pairedAt?: string; pushSeq?: number }[];
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -42,6 +44,7 @@ export function loadPinnedDevices(dir: string): Map<string, PinnedDevice> {
       publicKey: new Uint8Array(key),
       ...(typeof d.label === "string" ? { label: d.label } : {}),
       ...(typeof d.pairedAt === "string" ? { pairedAt: d.pairedAt } : {}),
+      ...(Number.isSafeInteger(d.pushSeq) && (d.pushSeq as number) > 0 ? { pushSeq: d.pushSeq as number } : {}),
     });
   }
   return out;
@@ -68,6 +71,7 @@ export function savePinnedDevices(dir: string, devices: Iterable<PinnedDevice>):
       publicKey: Buffer.from(d.publicKey).toString("base64url"),
       ...(d.label ? { label: d.label } : {}),
       ...(d.pairedAt ? { pairedAt: d.pairedAt } : {}),
+      ...(d.pushSeq ? { pushSeq: d.pushSeq } : {}),
     })),
   };
   writePrivate(devicesFile(dir), JSON.stringify(file));

@@ -9,7 +9,9 @@ import crypto from "node:crypto";
 import type WebSocketT from "ws";
 import { LINK_DIR } from "../paths.js";
 import { Channels } from "./channels.js";
-import { loadRemoteConfig, type RemoteConfig } from "./config.js";
+import { loadFirebaseConfig, loadRemoteConfig, type FirebaseConfig, type RemoteConfig } from "./config.js";
+import { Pusher } from "./push.js";
+import { startWakeListener, type WakeListener } from "./wake.js";
 import type net from "node:net";
 import { send as sendLine, type Msg } from "../ipc.js";
 import { askLink, startControl } from "./control.js";
@@ -23,6 +25,13 @@ import { safeCode } from "./oauth.js";
 import { getAccessToken } from "./session.js";
 
 const PREFIX = 16;
+/** ADR 0001: with the doorbell, the WebSocket closes after this long without any device. */
+export const IDLE_CLOSE_MS = 2 * 60_000;
+/** Without a subscription (402/4402) the link waits this long before trying again (after a token refresh). */
+export const NO_ENTITLEMENT_WAIT_MS = 15 * 60_000;
+/** connectOnce's result when the link itself closed an idle connection. */
+const IDLE = -1;
+const SUBSCRIBE_MESSAGE = "a subscription is needed for remote access: run `clamux remote subscribe`; waiting";
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 60_000;
 /** A connection that stayed up this long resets the backoff. */
@@ -68,13 +77,22 @@ export interface RunOptions {
 export async function runLink(opts: RunOptions = {}): Promise<number> {
   const print = opts.print ?? ((l: string) => console.log(l));
   const cfg = loadRemoteConfig(); // read before scrubbing: it may come from CLAMUX_RELAY_URL etc.
+  let firebase: FirebaseConfig | null = null;
+  try {
+    firebase = loadFirebaseConfig();
+  } catch (e) {
+    if (!(e instanceof RemoteError) || e.code !== "NOT_CONFIGURED" || !/not configured/.test(e.message)) throw e;
+    print("link: the doorbell is not configured: keeping the relay connection open all the time");
+  }
+  // Test-only knob, read before the environment is scrubbed (like every CLAMUX_* setting).
+  const idleMs = Number(process.env.CLAMUX_TEST_LINK_IDLE_MS) || IDLE_CLOSE_MS;
   scrubEnv();
   const identity = loadIdentity(LINK_DIR);
   if (!identity) throw new RemoteError("NOT_LOGGED_IN", "not logged in; run `clamux remote login`");
   await getAccessToken(LINK_DIR, cfg.relayUrl); // fails early with a clear message if the session is over
 
   const runId = crypto.randomUUID();
-  const link = new Link(cfg, identity, runId, print);
+  const link = new Link(cfg, identity, runId, print, firebase, idleMs);
   // One link per CLAMUX_HOME, and how `link status|stop` reach it (control.ts).
   const control = await startControl(LINK_DIR, {
     status: () => ({ ...link.state() }),
@@ -102,12 +120,28 @@ class Link {
   private readonly channels: Channels;
   private readonly startedAt = new Date().toISOString();
   private pairing: { session: PairingSession; sock: net.Socket; answer: ((yes: boolean) => void) | null } | null = null;
+  /** Aborted when the lease is ours no more (or the link stops): the doorbell and the pushes end with it. */
+  private readonly leaseAbort = new AbortController();
+  private wake: WakeListener | null = null;
+  /** With the doorbell: whether the WebSocket should be open now (a ring, a pairing, a device). */
+  private wanted = true;
+  private wakeUp: (() => void) | null = null;
+  /** Devices with a `peer up` on the current connection. */
+  private readonly devicesUp = new Set<string>();
+  private idleTimer: NodeJS.Timeout | undefined;
+  private idleClosing = false;
+  /** Set by a 402 / 4402 from the relay: no subscription. */
+  private noEntitlement = false;
+  /** The relay said REVOKED (access cut: dispute, refund, cancellation). */
+  private revoked = false;
 
   constructor(
     private readonly cfg: RemoteConfig,
     private readonly identity: InstanceIdentity,
     private readonly runId: string,
     private readonly print: (line: string) => void,
+    private readonly firebase: FirebaseConfig | null = null,
+    private readonly idleMs = IDLE_CLOSE_MS,
   ) {
     this.channels = new Channels(LINK_DIR, identity.clientId, identity.keyPair, {
       send: (deviceId, message) => this.sendFrame(deviceId, message),
@@ -121,7 +155,30 @@ class Link {
     if (this.abort.signal.aborted) return;
     this.print("link: stopping");
     this.abort.abort();
+    this.leaseAbort.abort();
+    this.wakeUp?.();
     this.ws?.close(1000);
+  }
+
+  /** Something needs the WebSocket open (a ring, a pairing). */
+  private want(why: string): void {
+    if (!this.firebase) return;
+    if (!this.wanted) this.print(`link: ${why}; connecting`);
+    this.wanted = true;
+    this.wakeUp?.();
+  }
+
+  /** With the doorbell, an open connection with no device and no pairing closes after idleMs. */
+  private armIdle(): void {
+    clearTimeout(this.idleTimer);
+    if (!this.firebase || this.devicesUp.size > 0 || this.pairing || this.ws?.readyState !== 1) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.devicesUp.size > 0 || this.pairing) return;
+      this.print(`link: no device for ${Math.round(this.idleMs / 1000)} s; closing the connection, listening to the doorbell`);
+      this.idleClosing = true;
+      this.ws?.close(1000);
+    }, this.idleMs);
+    this.idleTimer.unref();
   }
 
   private token(): Promise<string> {
@@ -150,6 +207,8 @@ class Link {
         if (e instanceof LeaseError && e.retryAfterSeconds !== null) {
           this.print(`link: ${e.message}`);
           await sleep(e.retryAfterSeconds * 1000, signal);
+          // A subscription bought meanwhile shows only in a new access token.
+          if (e.reason === "no_entitlement" && !signal.aborted) await getAccessToken(LINK_DIR, this.cfg.relayUrl, Number.POSITIVE_INFINITY).catch(() => {});
           continue;
         }
         if (e instanceof RemoteError && e.code === "UNREACHABLE") {
@@ -164,14 +223,48 @@ class Link {
     if (signal.aborted) return 0;
     this.print(`link: lease acquired (run ${this.runId})${takeover ? " by takeover" : ""}`);
     this.scheduleRenew();
+    this.startDoorbell();
+    void new Pusher({
+      linkDir: LINK_DIR, relayUrl: this.cfg.relayUrl, instanceId: this.identity.clientId, staticKey: this.identity.keyPair,
+      runId: this.runId, getAccessToken: (force) => getAccessToken(LINK_DIR, this.cfg.relayUrl, force ? Number.POSITIVE_INFINITY : undefined),
+      isConnected: (id) => this.channels.isOpen(id), onNoLease: () => void this.reacquire(),
+      log: (l) => this.print(l), signal: this.leaseAbort.signal,
+    }).run();
 
-    // 2. The WebSocket, reconnecting with backoff until stopped or refused for good.
+    // 2. The WebSocket, reconnecting with backoff until stopped or refused for good. With the doorbell it opens only
+    //    when wanted (a ring, a pairing) and closes again after IDLE_CLOSE_MS without devices.
     backoff = BACKOFF_MIN_MS;
     while (!signal.aborted && !this.fatal) {
+      if (this.firebase && !this.wanted) {
+        await new Promise<void>((r) => (this.wakeUp = r));
+        this.wakeUp = null;
+        continue;
+      }
       const openedAt = Date.now();
       const code = await this.connectOnce();
       this.channels.reset();
+      this.devicesUp.clear();
+      clearTimeout(this.idleTimer);
       if (signal.aborted || this.fatal) break;
+      if (code === IDLE) {
+        this.wanted = false;
+        backoff = BACKOFF_MIN_MS;
+        continue;
+      }
+      if (this.revoked) {
+        this.giveUp("access to this account was cut by the relay (REVOKED); run `clamux remote login` to see its state");
+        break;
+      }
+      if (this.noEntitlement) {
+        this.noEntitlement = false;
+        this.print(`link: ${SUBSCRIBE_MESSAGE} (next try in ${Math.round(NO_ENTITLEMENT_WAIT_MS / 60_000)} min)`);
+        await sleep(NO_ENTITLEMENT_WAIT_MS, signal);
+        if (signal.aborted) break;
+        await getAccessToken(LINK_DIR, this.cfg.relayUrl, Number.POSITIVE_INFINITY).catch((e) => {
+          if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message);
+        });
+        continue;
+      }
       if (Date.now() - openedAt > STABLE_MS) backoff = BACKOFF_MIN_MS;
       const wait = code === 4430 ? 10 * 60_000 : backoff + Math.floor(Math.random() * backoff * 0.2);
       this.print(`link: disconnected (${code}); reconnecting in ${Math.round(wait / 1000)} s`);
@@ -181,6 +274,8 @@ class Link {
     }
 
     // 3. Leave cleanly: give the lease back so the slot is free at once (U11).
+    this.leaseAbort.abort();
+    await this.wake?.done;
     clearTimeout(this.renewTimer);
     if (this.lease) {
       try {
@@ -208,7 +303,7 @@ class Link {
     try {
       this.lease = await this.acquire();
     } catch (e) {
-      if (e instanceof LeaseError && e.reason !== "instance_limit") return this.giveUp(e.message);
+      if (e instanceof LeaseError && e.reason !== "instance_limit" && e.reason !== "no_entitlement") return this.giveUp(e.message);
       if (e instanceof RemoteError && e.code === "SESSION_ENDED") return this.giveUp(e.message);
       this.print(`link: lease renewal failed (${e instanceof RemoteError ? e.code : "error"}); trying again`);
     }
@@ -235,7 +330,8 @@ class Link {
       this.lease = await this.acquire();
       this.scheduleRenew();
     } catch (e) {
-      if (e instanceof LeaseError && e.reason !== "instance_limit") this.giveUp(e.message);
+      if (e instanceof LeaseError && e.reason === "no_entitlement") this.noEntitlement = true; // the loop waits
+      else if (e instanceof LeaseError && e.reason !== "instance_limit") this.giveUp(e.message);
       else if (e instanceof RemoteError && e.code === "SESSION_ENDED") this.giveUp(e.message);
     }
   }
@@ -244,7 +340,23 @@ class Link {
     this.lease = null; // nothing to release: it is not ours any more
     this.fatal = { code: 1, message };
     this.abort.abort();
+    this.leaseAbort.abort();
+    this.wakeUp?.();
     this.ws?.close(1000);
+  }
+
+  /** The doorbell (protocol v1 §3.2), if configured: a ring opens the WebSocket. Ends with the lease. */
+  private startDoorbell(): void {
+    if (!this.firebase) return;
+    this.wanted = false; // listen to the doorbell; connect on a ring
+    this.wake = startWakeListener({
+      relayUrl: this.cfg.relayUrl, instanceId: this.identity.clientId, runId: this.runId, firebase: this.firebase,
+      getAccessToken: () => this.token(), lease: this.leaseAbort.signal,
+      onRing: () => this.want("the doorbell rang"),
+      onLog: (l) => this.print(l),
+      onNoLease: () => void this.reacquire(),
+      onFatal: (e) => this.giveUp(e.message),
+    });
   }
 
   /** One WebSocket connection, until it closes. Resolves with the close code. */
@@ -273,6 +385,7 @@ class Link {
       this.ws = ws;
       ws.on("open", () => {
         this.print("link: online");
+        this.armIdle();
       });
       ws.on("message", (data, isBinary) => {
         const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
@@ -282,6 +395,7 @@ class Link {
       ws.on("unexpected-response", (_req, res) => {
         this.print(`link: the relay refused the connection (HTTP ${res.statusCode ?? "?"})`);
         if (res.statusCode === 401) this.forceRefresh = true;
+        if (res.statusCode === 402) this.noEntitlement = true;
         ws.terminate();
       });
       ws.on("error", () => {}); // the close that follows is what matters
@@ -289,6 +403,11 @@ class Link {
         if (this.ws === ws) this.ws = null;
         if (code === 4401) this.forceRefresh = true;
         if (code === 4410) this.giveUp("this link was replaced by another connection with the same run");
+        if (code === 4402) this.noEntitlement = true;
+        if (this.idleClosing) {
+          this.idleClosing = false;
+          return resolve(IDLE);
+        }
         resolve(code);
       });
     }).finally(async () => {
@@ -334,6 +453,7 @@ class Link {
         finish: (result) => {
           p.answer?.(false);
           if (this.pairing === p) this.pairing = null;
+          this.armIdle();
           sendLine(sock, result.ok ? { t: "pair-done", deviceId: result.deviceId, label: result.label } : { t: "pair-failed", reason: result.reason });
           this.print(`link: pairing ${result.ok ? `done (device ${result.deviceId})` : `ended (${result.reason})`}`);
         },
@@ -341,6 +461,7 @@ class Link {
       });
       psk.fill(0); // the session keeps its own copy, zeroed when it ends
       this.pairing = p;
+      this.want("pairing"); // the phone answers over the relay connection
       sock.once("close", () => p.session.end({ ok: false, reason: "cancelled" }));
       return sendLine(sock, { t: "pair-ready" });
     }
@@ -426,6 +547,9 @@ class Link {
 
   private handleControl(m: Record<string, unknown>): void {
     if (m.t === "peer" && typeof m.device === "string" && UUID.test(m.device)) {
+      if (m.state === "up") this.devicesUp.add(m.device);
+      else if (m.state === "down") this.devicesUp.delete(m.device);
+      this.armIdle();
       if (m.state === "up" && m.mode === "device") this.channels.peerUp(m.device);
       else if (m.state === "up" && m.mode === "pair") {
         if (this.pairing) this.pairing.session.peerUp(m.device);
@@ -436,6 +560,8 @@ class Link {
       }
     } else if (m.t === "error") {
       this.print(`link: relay error ${safeCode(m.code)}`);
+      if (m.code === "REVOKED") this.revoked = true; // the 4401 that follows ends the link (protocol v1 §0.1)
+      if (m.code === "NO_ENTITLEMENT") this.noEntitlement = true;
     } else if (m.t === "bye") {
       this.print(`link: relay closing (${safeCode(m.reason)})`);
     }

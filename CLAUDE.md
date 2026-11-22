@@ -118,11 +118,22 @@ How the tests isolate themselves (copy this for new tests):
   the temp HOME; never install or call `launchctl`/`systemctl`/`schtasks` from a test.
 - Control socket (`control.ts`): directory must be ours and 0700, the socket ours and not a symlink (checked by
   client and server); long paths go to `$XDG_RUNTIME_DIR`/`os.tmpdir()`; lines over 16 KB cut the connection.
+- Link + doorbell: with Firebase configured the link holds the lease and the doorbell and opens the WebSocket only on
+  a ring or a pairing; it closes it after 2 min without devices (`CLAMUX_TEST_LINK_IDLE_MS` for tests, read before
+  the env scrub). Without Firebase it stays connected (old behaviour). 402/4402 -> "subscription needed", wait 15 min
+  (refresh first), no reconnect loop; 4401 + `REVOKED` -> stop and ask for `clamux remote login` (protocol v1 §0.1).
+- Push (`src/remote/push.ts`, protocol v1 §6/§6.1): working -> idle ("done") and -> waiting from a session poll that
+  also notices a state that began again between polls; Noise_K `push||instance||device`, 256-byte padded plaintext,
+  `POST /v1/push {device,c,runId}`; seq = max(last+1, now ms) allocated and saved in devices.json under its lock
+  before sending; no push to a device with an open KK channel. 202/204 have an empty body (`relayCall` accepts it).
 - Doorbell (`src/remote/wake.ts`, protocol v1 §3.2, ADR 0002 §3): `startWakeListener()` is a standalone module the
   link wires in (relay custom token -> Identity Toolkit ID token -> RTDB `text/event-stream`; polling fallback after
   5 min; closes when the lease signal aborts). Firebase settings: `remote.json` `firebase.{apiKey,rtdbUrl,...}` or
   `CLAMUX_FIREBASE_{API_KEY,RTDB_URL,RTDB_NS,IDENTITY_URL,SECURETOKEN_URL}` (`loadFirebaseConfig`). Tokens stay in
   memory (the Firebase refresh token is never persisted) and the stream URL (`?auth=`) is never logged.
+  Only the stream follows redirects (`streamRedirect`: 307/302, https, RTDB host, origin only, ≤ 2 hops, logged as
+  "redirected"); `rtdbUrl` must be an RTDB host (http only for the emulator, with a namespace). Tokens after drops:
+  at most one per 3 min; malformed-event log: once a minute.
   `test/remote-wake.test.mjs` uses fake relay/Auth/RTDB servers; `test/remote-wake-emu.test.mjs` runs against the
   Firebase Emulator from clamux-back (`scripts/emu.sh exec ...`, see the file header) and is skipped otherwise.
 

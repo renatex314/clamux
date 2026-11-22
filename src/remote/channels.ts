@@ -36,6 +36,11 @@ export class Channels {
     private readonly events: ChannelEvents,
   ) {}
 
+  /** Whether the device has an open KK channel right now (the app is connected). */
+  isOpen(deviceId: string): boolean {
+    return this.channels.get(deviceId)?.kind === "open";
+  }
+
   get openCount(): number {
     let n = 0;
     for (const c of this.channels.values()) if (c.kind === "open") n++;
