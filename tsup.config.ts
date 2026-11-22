@@ -1,7 +1,13 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/cli.ts", "src/index.ts"],
+  entry: {
+    cli: "src/cli.ts",
+    index: "src/index.ts",
+    // Loaded only by `clamux remote ...` (dynamic import); a separate entry so tests can import it from dist/.
+    // The test-only module (fixed ephemerals) is never built here: see tsup.test.config.ts.
+    "remote/noise": "src/remote/noise/index.ts",
+  },
   format: ["esm"],
   target: "node20",
   splitting: true, // keeps the TUI (react/ink) in a lazily-imported chunk so `clamux hook` starts fast

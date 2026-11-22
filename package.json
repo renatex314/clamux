@@ -8,15 +8,20 @@
   },
   "scripts": {
     "build": "tsup && tsc -p tsconfig.build.json",
+    "build:test": "tsup --config tsup.test.config.ts",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test \"test/*.test.mjs\"",
+    "vectors": "npm run build:test && node scripts/gen-noise-vectors.mjs",
+    "test": "npm run build && npm run build:test && node --test \"test/*.test.mjs\"",
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "ink": "^8.0.0",

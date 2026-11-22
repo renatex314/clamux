@@ -73,6 +73,19 @@ How the tests isolate themselves (copy this for new tests):
 - Tests use `node:test` + `node:assert/strict` in `test/*.test.mjs`, against the built `dist/`.
 - Commits: Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`), on a `feat/<slug>` or `fix/<slug>` branch.
 
+## Remote access (clamux-mobile)
+
+`src/remote/` is the opt-in remote access of ADR 0001/0002 (`clamux remote ...`). Rules:
+- It is loaded only with `await import()` from the `remote` commands; `test/noise.test.mjs` checks that the static
+  import graph of `dist/cli.js` and `dist/index.js` never reaches it or `@noble/*`.
+- `src/remote/noise/` implements the Noise state machine (rev. 34) over `@noble/*` (pinned exact versions). No
+  primitive of our own. Any change there needs the official vectors (`test/vectors/`), our vectors
+  (`test-vectors/clamux-relay-v1.json`, regenerate with `npm run vectors` and review the diff: the Kotlin app consumes
+  the same file) and a security review.
+- `src/remote/noise/testing.ts` (fixed ephemerals) is built only by `tsup.test.config.ts` into `dist-test/`
+  (`npm run build:test`, part of `npm test`; gitignored, not in `files`). `src/` never imports it, and
+  `src/remote/noise/index.ts` exports only types and factories, so the published build cannot fix an ephemeral.
+
 ## Known flaky test
 
 The test "a session whose claude cannot start fails with HOST_FAILED" (`test/sdk.test.mjs:258`) fails often on
