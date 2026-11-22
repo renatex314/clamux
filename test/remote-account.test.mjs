@@ -126,7 +126,7 @@ const relayServer = await listen((req, res, body) => {
     if (relay.mode === "503") return send(res, 503, { error: "unavailable" });
     // The relay registered the deletion (Stripe down) and will finish it by itself.
     if (relay.mode === "503-custom") return send(res, 503, relay.custom);
-    if (relay.mode === "503-pending") return send(res, 503, { error: "unavailable", deletion: "pending" });
+    if (relay.mode === "503-pending") return send(res, 503, { error: "unavailable", deletion: "pending", completesWithinMinutes: 60 });
     if (relay.mode === "401") return send(res, 401, { error: "unauthorized" });
     if (relay.mode === "no-confirm") return send(res, 200, { ok: true });
     const claims = JSON.parse(Buffer.from(j.idToken.split(".")[1], "base64url").toString());
@@ -388,11 +388,26 @@ describe("clamux remote account delete", { timeout: 180_000 }, () => {
     const h = deleteInPty();
     assert.equal(await within(h.exited, 40_000, "the command to end"), 0, h.out);
     const out = clean(h.out);
-    assert.match(out, /The deletion was registered and finishes by itself in a few minutes/);
+    assert.match(out, /The deletion was registered and finishes by itself within 1 hour \(the subscription is canceled/);
+    assert.ok(!/few minutes/.test(out));
     assert.match(out, /you do not need to repeat it/);
     assert.ok(!/Nothing was deleted/.test(out), "it must not claim nothing was deleted");
     assert.match(out, /This computer's remote identity was deleted/);
     assert.equal(relay.deletes.length, 1);
+    assert.equal(fs.existsSync(linkDir), false);
+  });
+
+  test("the time the relay announces (completesWithinMinutes) is respected; nonsense falls back to 1 hour", async () => {
+    assert.equal(internals.withinText(60), "within 1 hour");
+    assert.equal(internals.withinText(120), "within 2 hours");
+    assert.equal(internals.withinText(90), "within 90 minutes");
+    assert.equal(internals.withinText(1), "within 1 minute");
+    for (const bad of [undefined, null, 0, -5, 1.5, 1441, "60", NaN, Infinity, {}]) assert.equal(internals.withinText(bad), "within 1 hour", String(bad));
+    relay.mode = "503-custom";
+    relay.custom = { error: "unavailable", deletion: "pending", completesWithinMinutes: 90 };
+    const h = deleteInPty();
+    assert.equal(await within(h.exited, 40_000, "the command to end"), 0, h.out);
+    assert.match(clean(h.out), /finishes by itself within 90 minutes/);
     assert.equal(fs.existsSync(linkDir), false);
   });
 

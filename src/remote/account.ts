@@ -106,6 +106,16 @@ function checkFresh(idToken: string, email: string | undefined, nowMs: number): 
   }
 }
 
+/**
+ * "within 1 hour": how long the relay says a registered deletion takes (`completesWithinMinutes` in its 503 body,
+ * 60 today). A value that is not a whole number of minutes between 1 and 24 h is not believed: 1 hour.
+ */
+export function withinText(minutes: unknown): string {
+  const m = typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440 ? minutes : 60;
+  if (m % 60 === 0) return `within ${m / 60} hour${m === 60 ? "" : "s"}`;
+  return `within ${m} minute${m === 1 ? "" : "s"}`;
+}
+
 function formatRefund(r: unknown): string {
   const v = r as { amount?: unknown; currency?: unknown } | null;
   if (!v || typeof v.amount !== "number" || !Number.isFinite(v.amount) || typeof v.currency !== "string") return "no refund (nothing unused to give back)";
@@ -172,6 +182,7 @@ export async function deleteAccount(opts: DeleteAccountOptions, print: Print): P
   // 3. The deletion. The challenge is used up by the relay even if this fails: a retry starts from step 1.
   let answer: unknown;
   let pending = false;
+  let pendingWithin = withinText(undefined);
   try {
     answer = (await relayCall(cfg.relayUrl, "/v1/accounts/me", { method: "DELETE", body: { idToken, challenge }, timeoutMs: DELETE_TIMEOUT_MS })).json;
   } catch (e) {
@@ -182,6 +193,7 @@ export async function deleteAccount(opts: DeleteAccountOptions, print: Print): P
     if (e.status === 503 && e.body.deletion === "pending") {
       // The relay REGISTERED the deletion (Stripe was down) and finishes it by itself: cancel, refund, erase.
       pending = true;
+      pendingWithin = withinText(e.body.completesWithinMinutes);
     } else if (e.status === 503) {
       throw new RemoteError("UNREACHABLE", "Stripe did not answer. Nothing was deleted; try again in a few minutes.");
     } else if (e.status === 429) {
@@ -198,7 +210,7 @@ export async function deleteAccount(opts: DeleteAccountOptions, print: Print): P
     }
   }
   if (pending) {
-    print("The deletion was registered and finishes by itself in a few minutes (the subscription is canceled and the unused");
+    print(`The deletion was registered and finishes by itself ${pendingWithin} (the subscription is canceled and the unused`);
     print("part refunded); you do not need to repeat it.");
     const left = await wipeLocal(print);
     print(left

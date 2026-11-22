@@ -147,7 +147,8 @@ How the tests isolate themselves (copy this for new tests):
   both directions (only the app may omit it); the e-mail must match the stored login. A retry starts again from a new challenge. **Nothing local
   is touched until the relay answers 200 `deleted: true`**; 503/no answer/401/429/other answers keep every file. The one
   exception is a 503 with `deletion: "pending"` (the relay REGISTERED it and finishes by itself): said so, "no need to
-  repeat", and the local side goes the same way; a 503 without that field says "nothing was deleted". The challenge's
+  repeat" and "within 1 hour" (the relay's `completesWithinMinutes`, 60 today, is respected when it is a whole number of
+  minutes from 1 to 1440), and the local side goes the same way; a 503 without that field says "nothing was deleted". The challenge's
   5 minutes are measured on the local clock from when it arrived (`CLAMUX_TEST_DELETE_CHALLENGE_MS`, tests, only
   shorter), not by the relay's `expiresAt`. Then:
   stop the link, remove the autostart, delete `LINK_DIR` (`remote.json` lives outside it and stays). `--local-only`
