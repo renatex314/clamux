@@ -196,6 +196,12 @@ v1, poll `cx.screen()` (or `capturePane`, `sessions.ts:507`, refreshed every ~12
 while subscribed, and send only when it changed. A later host message such as `watch-screen` (no resize) needs a
 capability flag in the host's `pong` (`host.ts:273`) so the link still works with hosts started by an older version.
 
+**Revocation and open channels (m1-cli-link):** the link re-reads `devices.json` on every `peer up`, so a device
+removed from it (local revocation) gets no new channel; a channel that is already open stays open until that device's
+next `peer up` (or the link restarts). Closing it at once is the job of `clamux remote devices revoke` (it must also
+tell the running link, through its control socket). The link cannot close a device's connection at the relay
+(protocol v1 §5); it drops the channel and ignores that device's frames.
+
 Authorization is the E2E channel: an op is accepted only on a Noise_KK channel whose remote static key is pinned in
 `devices.json`. The relay's JWT only routes.
 

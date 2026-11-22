@@ -8,3 +8,7 @@ export { getAccessToken, loadSession, saveSession, withSessionLock, SESSION_ENDE
 export { loginNonce } from "./identity.js";
 export { RemoteError } from "./errors.js";
 export { REFRESH_TIMEOUT_MS } from "./relay.js";
+export { loadOrCreateIdentity } from "./identity.js";
+export { savePinnedDevices } from "./devices.js";
+export { encodeReply, MAX_PLAINTEXT } from "./rpc.js";
+export { scrubEnv } from "./link.js";

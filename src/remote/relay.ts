@@ -24,14 +24,31 @@ export class RelayNetworkError extends RemoteError {
   }
 }
 
-/** A relay answer other than success: the HTTP status and the `error` code. */
+/**
+ * A relay answer other than success: the HTTP status, the `error` code, the rest of the JSON body (for the extra
+ * fields some errors carry, e.g. `online` or `renewedAt`: callers read only what they expect) and `Retry-After`.
+ */
 export class RelayHttpError extends RemoteError {
-  constructor(readonly status: number, readonly errorCode: string) {
+  constructor(
+    readonly status: number,
+    readonly errorCode: string,
+    readonly body: Record<string, unknown> = {},
+    readonly retryAfterSeconds: number | null = null,
+  ) {
     super(status === 401 ? "SESSION_ENDED" : "UNREACHABLE", `the relay answered ${status} (${errorCode})`);
   }
 }
 
-async function call(relayUrl: string, path: string, init: { method: string; body?: unknown; timeoutMs?: number }): Promise<{ status: number; json: unknown }> {
+export interface CallInit {
+  method: string;
+  body?: unknown;
+  /** Access token (Authorization: Bearer). */
+  token?: string;
+  timeoutMs?: number;
+}
+
+/** One request to the relay; JSON in and out. Throws RelayNetworkError (no answer) or RelayHttpError (>= 400). */
+export async function relayCall(relayUrl: string, path: string, init: CallInit): Promise<{ status: number; json: unknown }> {
   let r: Response;
   try {
     r = await fetch(`${relayUrl}${path}`, {
@@ -39,6 +56,7 @@ async function call(relayUrl: string, path: string, init: { method: string; body
       headers: {
         accept: "application/json",
         ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(init.token ? { authorization: `Bearer ${init.token}` } : {}),
       },
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       signal: AbortSignal.timeout(init.timeoutMs ?? HTTP_TIMEOUT_MS),
@@ -57,8 +75,10 @@ async function call(relayUrl: string, path: string, init: { method: string; body
     }
   }
   if (r.status >= 400) {
-    const code = json && typeof json === "object" && "error" in json ? safeCode((json as { error: unknown }).error) : "unknown";
-    throw new RelayHttpError(r.status, code);
+    const body = json && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : {};
+    const code = "error" in body ? safeCode(body.error) : "unknown";
+    const ra = Number(r.headers.get("retry-after"));
+    throw new RelayHttpError(r.status, code, body, Number.isFinite(ra) && ra >= 0 ? ra : null);
   }
   return { status: r.status, json };
 }
@@ -87,7 +107,7 @@ export async function relayLogin(
   body: { idToken: string; clientId: string; publicKey: string },
 ): Promise<RelayTokens> {
   try {
-    return asTokens((await call(relayUrl, "/v1/auth/google", { method: "POST", body: { ...body, kind: "instance" } })).json);
+    return asTokens((await relayCall(relayUrl, "/v1/auth/google", { method: "POST", body: { ...body, kind: "instance" } })).json);
   } catch (e) {
     if (!(e instanceof RelayHttpError)) throw e;
     switch (e.errorCode) {
@@ -107,11 +127,11 @@ export async function relayLogin(
 
 /** POST /v1/auth/refresh. A 401 means the session is over (revoked, expired or reused). */
 export async function relayRefresh(relayUrl: string, refreshToken: string): Promise<RelayTokens> {
-  return asTokens((await call(relayUrl, "/v1/auth/refresh", { method: "POST", body: { refreshToken }, timeoutMs: REFRESH_TIMEOUT_MS })).json);
+  return asTokens((await relayCall(relayUrl, "/v1/auth/refresh", { method: "POST", body: { refreshToken }, timeoutMs: REFRESH_TIMEOUT_MS })).json);
 }
 
 /** POST /v1/auth/logout: revokes the whole family; idempotent (204). */
 export async function relayLogout(relayUrl: string, refreshToken: string): Promise<void> {
-  await call(relayUrl, "/v1/auth/logout", { method: "POST", body: { refreshToken } });
+  await relayCall(relayUrl, "/v1/auth/logout", { method: "POST", body: { refreshToken } });
 }
 

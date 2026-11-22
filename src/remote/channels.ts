@@ -1,0 +1,124 @@
+/**
+ * One Noise KK channel per device on the multiplexed link (protocol v1 §3.1, §4). The instance is always the
+ * responder; the prologue binds `kk || instance_id || device_id` (§1), so a frame delivered to the wrong channel
+ * fails its AEAD and breaks only that channel. A broken or dropped channel never resumes: the next `peer up` starts
+ * a fresh handshake. Rekey every 10,000 messages is done by the Noise Transport itself.
+ */
+import { createHandshake, prologue, transportOf, type HandshakeState, type KeyPair, type Transport } from "./noise/index.js";
+import { loadPinnedDevices } from "./devices.js";
+import { RpcConnection } from "./rpc.js";
+
+type State =
+  | { kind: "handshake"; hs: HandshakeState }
+  | { kind: "open"; transport: Transport; rpc: RpcConnection; queue: Promise<void>; pending: number }
+  | { kind: "dead" };
+
+/** Requests a channel may have waiting; more get BUSY right away instead of piling up in memory. */
+export const MAX_PENDING = 16;
+
+export interface ChannelEvents {
+  /** A Noise message for `deviceId` (the link adds the 16-byte prefix). */
+  send: (deviceId: string, message: Uint8Array) => void;
+  /** Metadata only (no content, no keys): for the link's log and status. */
+  log: (event: string, deviceId: string) => void;
+}
+
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+
+export class Channels {
+  private readonly channels = new Map<string, State>();
+
+  constructor(
+    private readonly linkDir: string,
+    private readonly instanceId: string,
+    private readonly staticKey: KeyPair,
+    private readonly events: ChannelEvents,
+  ) {}
+
+  get openCount(): number {
+    let n = 0;
+    for (const c of this.channels.values()) if (c.kind === "open") n++;
+    return n;
+  }
+
+  /** `peer up` for a device in mode "device": a new handshake, with the device's pinned key (re-read now). */
+  peerUp(deviceId: string): void {
+    let pinned;
+    try {
+      pinned = loadPinnedDevices(this.linkDir).get(deviceId);
+    } catch {
+      // devices.json corrupt or unsafe (permissions, symlink): no channel for anyone until it is fixed; fail closed.
+      this.channels.set(deviceId, { kind: "dead" });
+      return this.events.log("devices_file_invalid", deviceId);
+    }
+    if (!pinned) {
+      this.channels.set(deviceId, { kind: "dead" });
+      return this.events.log("not_paired_locally", deviceId);
+    }
+    const hs = createHandshake({
+      pattern: "KK",
+      initiator: false,
+      prologue: prologue("kk", this.instanceId, deviceId),
+      s: this.staticKey,
+      rs: pinned.publicKey,
+    });
+    this.channels.set(deviceId, { kind: "handshake", hs });
+  }
+
+  peerDown(deviceId: string): void {
+    this.channels.delete(deviceId);
+  }
+
+  /** Everything is gone (the link connection dropped): every device starts over. */
+  reset(): void {
+    this.channels.clear();
+  }
+
+  /** A Noise message from `deviceId`. Any failure kills that channel only. */
+  receive(deviceId: string, message: Uint8Array): void {
+    const ch = this.channels.get(deviceId);
+    if (!ch || ch.kind === "dead") return;
+    if (ch.kind === "handshake") {
+      try {
+        const payload = JSON.parse(dec.decode(ch.hs.readMessage(message))) as { v?: unknown };
+        if (payload.v !== 1) throw new Error("version");
+        this.events.send(deviceId, ch.hs.writeMessage(enc.encode(JSON.stringify({ v: 1, caps: ["rpc1"] }))));
+        this.channels.set(deviceId, { kind: "open", transport: transportOf(ch.hs), rpc: new RpcConnection(), queue: Promise.resolve(), pending: 0 });
+        this.events.log("channel_open", deviceId);
+      } catch {
+        // Wrong static key (not the pinned one), wrong prologue, bad payload: no channel, nothing sent back.
+        this.channels.set(deviceId, { kind: "dead" });
+        this.events.log("handshake_failed", deviceId);
+      }
+      return;
+    }
+    let plaintext: Uint8Array;
+    try {
+      plaintext = ch.transport.decrypt(message);
+    } catch {
+      this.channels.set(deviceId, { kind: "dead" });
+      return this.events.log("channel_broken", deviceId);
+    }
+    if (ch.pending >= MAX_PENDING) {
+      try {
+        for (const r of ch.rpc.busy(plaintext)) this.events.send(deviceId, ch.transport.encrypt(r));
+      } catch {
+        this.channels.set(deviceId, { kind: "dead" });
+      }
+      return;
+    }
+    // Requests of one channel are answered in order; replies are encrypted only if the channel is still this one.
+    ch.pending++;
+    ch.queue = ch.queue.then(async () => {
+      const replies = await ch.rpc.handle(plaintext).finally(() => ch.pending--);
+      if (this.channels.get(deviceId) !== ch) return;
+      try {
+        for (const r of replies) this.events.send(deviceId, ch.transport.encrypt(r));
+      } catch {
+        this.channels.set(deviceId, { kind: "dead" });
+        this.events.log("channel_broken", deviceId);
+      }
+    }).catch(() => {});
+  }
+}

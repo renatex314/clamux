@@ -19,7 +19,10 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
                                        back the address it ends on)
   clamux remote logout [--forget-instance [--yes]]
                                        end the remote session; --forget-instance also deletes this instance's key
-                                       (paired phones will have to pair again)`;
+                                       (paired phones will have to pair again)
+  clamux remote link run [--takeover]  connect this computer to the relay for the paired phones (foreground; Ctrl-c
+                                       stops it). --takeover: take the instance over from another computer (3/day)
+  clamux remote link status|stop       show or stop the running link`;
 
 const print = (line: string) => console.log(line);
 
@@ -89,6 +92,29 @@ async function logout(args: string[]): Promise<void> {
   print(forget ? "Logged out, and this instance's key was deleted." : "Logged out. (This instance's key is kept for the next login.)");
 }
 
+async function link(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const { linkStatus, runLink, stopLink } = await import("./link.js");
+  switch (sub) {
+    case "run": {
+      const { values } = parseArgs({ args: rest, options: { takeover: { type: "boolean" } } });
+      const code = await runLink({ takeover: Boolean(values.takeover), print });
+      if (code !== 0) process.exit(code);
+      return;
+    }
+    case "status": {
+      const s = await linkStatus();
+      if (!s) return print("link: not running");
+      return print(`link: running (pid ${s.pid}), ${s.connected ? "connected" : "not connected"}, ` +
+        `${s.channels} phone channel(s) open, run ${s.runId}${s.leaseExpiresAt ? `, lease until ${s.leaseExpiresAt}` : ""}`);
+    }
+    case "stop":
+      return print((await stopLink()) ? "link: stopped" : "link: not running");
+    default:
+      throw new RemoteError("INVALID", "usage: clamux remote link run [--takeover] | status | stop");
+  }
+}
+
 export async function runRemote(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
   try {
@@ -97,6 +123,8 @@ export async function runRemote(argv: string[]): Promise<void> {
         return await login(rest);
       case "logout":
         return await logout(rest);
+      case "link":
+        return await link(rest);
       case undefined:
       case "help":
       case "-h":
@@ -121,7 +149,7 @@ export async function runRemote(argv: string[]): Promise<void> {
         return;
       }
       default:
-        throw new RemoteError("INVALID", `unknown remote command '${sub}' (login, logout)`);
+        throw new RemoteError("INVALID", `unknown remote command '${sub}' (login, logout, link)`);
     }
   } catch (e) {
     if (e instanceof RemoteError) {

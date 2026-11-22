@@ -97,6 +97,16 @@ How the tests isolate themselves (copy this for new tests):
   Plain `http://` is accepted only for 127.0.0.1/localhost. `test/remote-login.test.mjs` runs fake Google and relay
   servers on 127.0.0.1.
 
+- Link (`src/remote/{link,lease,channels,rpc,devices}.ts`, `clamux remote link run|stop|status`): one WebSocket
+  `mode=link` for all devices, frames = 16-byte device id + Noise message (protocol v1 §3.1); one KK channel per
+  device, keyed to the pinned key in `devices.json` (re-read on every `peer up`); RPC read-only for now (other ops
+  DENIED). The link scrubs every `CLAMUX_*` but `CLAMUX_HOME` from its environment, uses `screen()` never `attach`,
+  never takes a lease over by itself (only `--takeover`, first attempt only), and logs metadata only. Nothing a
+  frame, a control message or a bad `devices.json` does may throw out of the link (fail closed per channel).
+  `link status|stop` and "one link per CLAMUX_HOME" go through its control socket (`control.ts`), never a pid.
+  `ws` (pinned) is imported lazily.
+  `test/remote-link.test.mjs` runs a fake relay and fake devices (dist-test Noise against the published one).
+
 ## Known flaky test
 
 The test "a session whose claude cannot start fails with HOST_FAILED" (`test/sdk.test.mjs:258`) fails often on
