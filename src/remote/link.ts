@@ -87,7 +87,8 @@ export async function runLink(opts: RunOptions = {}): Promise<number> {
   // Test-only knob, read before the environment is scrubbed (like every CLAMUX_* setting).
   // Only ever shorter: a stray value in the environment cannot keep idle connections open longer.
   const idleMs = Math.min(IDLE_CLOSE_MS, Number(process.env.CLAMUX_TEST_LINK_IDLE_MS) || IDLE_CLOSE_MS);
-  const pushGroupMs = Number(process.env.CLAMUX_TEST_PUSH_GROUP_MS) || undefined; // capped by Pusher
+  const groupEnv = Number(process.env.CLAMUX_TEST_PUSH_GROUP_MS);
+  const pushGroupMs = Number.isFinite(groupEnv) && groupEnv > 0 ? groupEnv : undefined; // invalid: default; capped by Pusher
   scrubEnv();
   const identity = loadIdentity(LINK_DIR);
   if (!identity) throw new RemoteError("NOT_LOGGED_IN", "not logged in; run `clamux remote login`");
@@ -122,6 +123,8 @@ class Link {
   private readonly channels: Channels;
   private readonly startedAt = new Date().toISOString();
   private pairing: { session: PairingSession; sock: net.Socket; answer: ((yes: boolean) => void) | null } | null = null;
+  /** `clamux remote pair` that asked first (`pair-begin`), before it opens a window and draws a QR. */
+  private pairReserved: net.Socket | null = null;
   /** Aborted when the lease is ours no more (or the link stops): the doorbell and the pushes end with it. */
   private readonly leaseAbort = new AbortController();
   private wake: WakeListener | null = null;
@@ -435,6 +438,14 @@ class Link {
    */
   onLocal(m: Msg, sock: net.Socket): void {
     const UUIDV = UUID;
+    const busy = () => this.pairing !== null || (this.pairReserved !== null && this.pairReserved !== sock && !this.pairReserved.destroyed);
+    if (m.t === "pair-begin") {
+      // Asked before any window or QR exists, so a second `pair` fails before it shows a code nobody can use.
+      if (busy()) return sendLine(sock, { t: "pair-failed", reason: "another pairing is in progress" });
+      this.pairReserved = sock;
+      sock.once("close", () => { if (this.pairReserved === sock) this.pairReserved = null; });
+      return sendLine(sock, { t: "pair-reserved" });
+    }
     if (m.t === "pair") {
       const psk = typeof m.psk === "string" ? Buffer.from(m.psk, "base64url") : null;
       const expiresAt = typeof m.expiresAt === "string" ? Date.parse(m.expiresAt) : NaN;
@@ -442,7 +453,7 @@ class Link {
         psk?.fill(0);
         return sendLine(sock, { t: "pair-failed", reason: "bad request" });
       }
-      if (this.pairing) {
+      if (busy()) {
         psk.fill(0);
         return sendLine(sock, { t: "pair-failed", reason: "another pairing is in progress" });
       }
@@ -466,7 +477,16 @@ class Link {
       psk.fill(0); // the session keeps its own copy, zeroed when it ends
       this.pairing = p;
       this.want("pairing"); // the phone answers over the relay connection
-      sock.once("close", () => p.session.end({ ok: false, reason: "cancelled" }));
+      // `pair` gone (Ctrl-c, killed, terminal closed) while its pairing runs: end it here and close the window on the
+      // relay, so the next `pair` works at once and the QR shown is worth nothing (QA M1 B4).
+      sock.once("close", () => {
+        if (this.pairing !== p) return; // it already ended; `pair` closed the window itself
+        p.session.end({ ok: false, reason: "cancelled" });
+        void this.token()
+          .then((token) => relayCall(this.cfg.relayUrl, "/v1/instances/me/pairing-window", { method: "DELETE", token }))
+          .then(() => this.print("link: pairing window closed (the pair command went away)"))
+          .catch(() => this.print("link: could not close the pairing window; it expires by itself"));
+      });
       return sendLine(sock, { t: "pair-ready" });
     }
     if (m.t === "pair-answer") {

@@ -71,12 +71,12 @@ internals.saveSession(linkDir, relayUrl, {
 
 const ENV = {
   PATH: process.env.PATH, HOME: tmp, TMPDIR: process.env.TMPDIR ?? "/tmp", LANG: "en_US.UTF-8",
-  CLAMUX_RELAY_URL: relayUrl, CLAMUX_GOOGLE_CLIENT_ID: "test-client", CLAMUX_BROWSER: "none", CLAMUX_TEST_SUBSCRIBE_POLL_MS: "100",
+  CLAMUX_RELAY_URL: relayUrl, CLAMUX_GOOGLE_CLIENT_ID: "test-client", CLAMUX_BROWSER: "none", CLAMUX_TEST_SUBSCRIBE_POLL_MS: "1000",
 };
 const outputs = [];
-function cli(args, ms = 20_000) {
+function cli(args, ms = 30_000, env = ENV) {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [path.join(root, "dist/cli.js"), "remote", "subscribe", ...args], { env: ENV });
+    const p = spawn(process.execPath, [path.join(root, "dist/cli.js"), "remote", "subscribe", ...args], { env });
     let out = "";
     let err = "";
     const t = setTimeout(() => p.kill("SIGKILL"), ms);
@@ -132,13 +132,13 @@ describe("clamux remote subscribe", { timeout: 120_000 }, () => {
   });
 
   test("429 on the status poll is respected (Retry-After); 503 is retried with backoff", async () => {
-    R.pollScript = [[429, { error: "rate_limited" }, { "retry-after": "1" }], OPEN, [503, { error: "billing_unavailable" }], DONE];
+    R.pollScript = [[429, { error: "rate_limited" }, { "retry-after": "3" }], OPEN, [503, { error: "billing_unavailable" }], DONE];
     const polls = R.polls.length;
     const r = await cli([]);
     assert.equal(r.code, 0, r.err);
     const t = R.polls.slice(polls);
     assert.equal(t.length, 4);
-    assert.ok(t[1] - t[0] >= 950, `waited ${t[1] - t[0]} ms after the 429`);
+    assert.ok(t[1] - t[0] >= 2900, `waited ${t[1] - t[0]} ms after the 429`);
   });
 
   test("503 on the checkout itself: a clear message, no polling", async () => {
@@ -158,7 +158,8 @@ describe("clamux remote subscribe", { timeout: 120_000 }, () => {
   });
 
   test("an address that is not Stripe's is never opened or printed", async () => {
-    for (const bad of ["https://evil.example/pay", "http://checkout.stripe.com/x", "https://checkout.stripe.com.evil.example/x", "https://checkout.stripe.com:8443/x"]) {
+    for (const bad of ["https://evil.example/pay", "http://checkout.stripe.com/x", "https://checkout.stripe.com.evil.example/x",
+      "https://checkout.stripe.com:8443/x", "https://billing.stripe.com/p/x", "https://evil.stripe.com/x", "https://u@checkout.stripe.com/x"]) {
       R.url = bad;
       const r = await cli(["--no-browser"]);
       assert.equal(r.code, 1, bad);
@@ -171,6 +172,15 @@ describe("clamux remote subscribe", { timeout: 120_000 }, () => {
     const r = await cli(["--manage", "--no-browser"]);
     assert.equal(r.code, 0, r.err);
     assert.match(r.out, /manage your subscription \(card, invoices, cancellation\):\n  https:\/\/billing\.stripe\.com\/p\/session\/test_123/);
+    assert.match(r.out, /personal and valid for a short time/);
+    // With a browser: the personal link is not printed.
+    const opened = await cli(["--manage"]);
+    assert.equal(opened.code, 0, opened.err);
+    assert.match(opened.out, /Opening the billing portal in your browser/);
+    assert.ok(!/stripe\.com/.test(opened.out), "the portal link is not shown when the browser opens it");
+    // Only billing.stripe.com for the portal.
+    R.portalAnswer = [200, { url: "https://checkout.stripe.com/p/session/x" }];
+    assert.equal((await cli(["--manage", "--no-browser"])).code, 1);
     R.portalAnswer = [409, { error: "no_customer" }];
     const n = await cli(["--manage"]);
     assert.equal(n.code, 1);
@@ -195,6 +205,17 @@ describe("clamux remote subscribe", { timeout: 120_000 }, () => {
     assert.equal(bad.code, 1);
     assert.match(bad.err, /usage: clamux remote subscribe --plan basic\|pro/);
     assert.equal((await cli(["gold"])).code, 1);
+  });
+
+  test("an invalid CLAMUX_TEST_SUBSCRIBE_POLL_MS falls back to the default 1.5 s", async () => {
+    for (const v of ["abc", "-5", "0", "Infinity"]) {
+      R.pollScript = [OPEN, DONE];
+      const polls = R.polls.length;
+      const r = await cli([], 30_000, { ...ENV, CLAMUX_TEST_SUBSCRIBE_POLL_MS: v });
+      assert.equal(r.code, 0, r.err);
+      const t = R.polls.slice(polls);
+      assert.ok(t[1] - t[0] >= 1400, `${v}: waited ${t[1] - t[0]} ms`);
+    }
   });
 
   test("no token in anything printed", () => {

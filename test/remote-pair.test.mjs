@@ -302,6 +302,7 @@ const ENV = {
 };
 const outputs = [];
 const children = [];
+let qaLink = null;
 function startLink() {
   const p = spawn(process.execPath, [path.join(root, "dist/cli.js"), "remote", "link", "run"], { env: ENV, stdio: ["ignore", "pipe", "pipe"] });
   const h = { p, out: "", code: undefined };
@@ -324,8 +325,8 @@ function cli(args, { env = ENV, ms = 15_000 } = {}) {
   });
 }
 /** `clamux remote pair` in a pty. `onPrompt(out)` is called when it asks to confirm. */
-function pairInPty() {
-  const term = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "remote", "pair"], { env: ENV, cols: 120, rows: 60, cwd: tmp });
+function pairInPty(args = []) {
+  const term = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "remote", "pair", ...args], { env: ENV, cols: 120, rows: 60, cwd: tmp });
   const h = { term, out: "", code: undefined };
   term.onData((d) => (h.out += d));
   h.exited = new Promise((r) => term.onExit(({ exitCode }) => ((h.code = exitCode), outputs.push(h.out), r(exitCode))));
@@ -379,7 +380,8 @@ describe("clamux remote pair / devices / instances / autostart", { timeout: 240_
   });
 
   test("pair refuses to run inside a clamux session, and without a terminal", async () => {
-    const r = await cli(["pair"], { env: { ...ENV, CLAMUX_NAME: "some-session" } });
+    const r = await cli(["pair", "--show-link"], { env: { ...ENV, CLAMUX_NAME: "some-session" } });
+    assert.ok(!/clamux:\/\/pair/.test(r.out + r.err), "--show-link does not get around the refusal");
     assert.equal(r.code, 1);
     assert.match(r.err, /does not run inside a clamux session: .*read_screen.*normal terminal/);
     assert.equal(relay.windowsOpened, 0);
@@ -557,6 +559,64 @@ describe("clamux remote pair / devices / instances / autostart", { timeout: 240_
     assert.ok(pinnedIds().includes(phone.id));
     await until(async () => /not running/.test((await cli(["link", "status"])).out), 10_000, "the temporary link to stop");
     assert.equal(relay.lease, null);
+  });
+
+  test("B4: a pair killed while waiting does not leave the pairing stuck in the link; the window is closed", async () => {
+    qaLink = startLink(); // the B4/B5 tests share it; the last one stops it
+    await qaLink.waitFor(/link: online/);
+    const deletes = relay.windowDeletes;
+    const first = pairInPty();
+    await first.waitFor(/Waiting for the phone/);
+    first.term.kill("SIGTERM"); // like Ctrl-c
+    await within(first.exited, 10_000, "the first pair to exit");
+    await until(() => relay.windowDeletes > deletes, 5000, "the window to be closed");
+    const second = pairInPty();
+    await second.waitFor(/Waiting for the phone/);
+    const phone = new Phone();
+    phone.pairWith(decodeQr(second.out));
+    await second.waitFor(/\[y\/N\]/);
+    second.term.write("y\r");
+    assert.equal(await within(second.exited, 15_000, "the second pair to exit"), 0, second.out);
+    assert.ok(!/another pairing is in progress/.test(second.out));
+    assert.ok(pinnedIds().includes(phone.id));
+  });
+
+  test("B5: --show-link also prints the clamux://pair link with a warning; without it, no link in the output", async () => {
+    const plain = pairInPty();
+    await plain.waitFor(/Waiting for the phone/);
+    const clean = (o) => o.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "");
+    assert.ok(!/clamux:\/\/pair/.test(clean(plain.out)), "no link without the flag");
+    plain.term.kill("SIGTERM");
+    await within(plain.exited, 10_000, "pair to exit");
+    const shown = pairInPty(["--show-link"]);
+    await shown.waitFor(/Waiting for the phone/);
+    const out = clean(shown.out);
+    assert.match(out, /one-time secret valid for 5 minutes:\ndo not share it/);
+    const printed = out.match(/^  (clamux:\/\/pair\?\S+)$/m)?.[1];
+    assert.ok(printed, "the link is printed on its own line");
+    assert.equal(printed, decodeQr(shown.out), "the same link as the QR");
+    // The printed link pairs exactly like the QR.
+    const phone = new Phone();
+    phone.pairWith(printed);
+    await shown.waitFor(/\[y\/N\]/);
+    shown.term.write("y\r");
+    assert.equal(await within(shown.exited, 15_000, "pair to exit"), 0, shown.out);
+    assert.ok(pinnedIds().includes(phone.id));
+  });
+
+  test("B4: a pairing already in progress is refused before any QR is drawn", async () => {
+    const busy = pairInPty();
+    await busy.waitFor(/Waiting for the phone/);
+    const windows = relay.windowsOpened;
+    const second = pairInPty();
+    assert.equal(await within(second.exited, 15_000, "the second pair to exit"), 1);
+    assert.match(second.out, /another pairing is in progress/);
+    assert.ok(!/Scan this code/.test(second.out), "no QR drawn");
+    assert.equal(relay.windowsOpened, windows, "no window opened");
+    busy.term.kill("SIGTERM");
+    await within(busy.exited, 10_000, "the first pair to exit");
+    assert.match((await cli(["link", "stop"])).out, /link: stopped/);
+    await within(qaLink.exited, 10_000, "the link to exit");
   });
 
   test("instances lists the account's computers; release explains every refusal", async () => {

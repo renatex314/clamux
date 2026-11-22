@@ -24,6 +24,7 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
                                        stops it). --takeover: take the instance over from another computer (3/day)
   clamux remote link status|stop       show or stop the running link
   clamux remote pair                   pair a phone: shows a QR code for the clamux app, then asks you to confirm
+  clamux remote pair --show-link       also print the pairing link (for a phone without a camera; it holds a secret)
   clamux remote devices                the paired phones
   clamux remote devices revoke <id> [--everywhere]
                                        unpair a phone from this computer (--everywhere: from the whole account)
@@ -33,7 +34,9 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
   clamux remote disable                stop the link and remove the autostart
   clamux remote subscribe [basic|pro] [--no-browser]
                                        subscribe (Stripe Checkout in the browser); remote access needs it
-  clamux remote subscribe --manage     card, invoices and cancellation (Stripe Customer Portal)
+  clamux remote subscribe --manage [--no-browser]
+                                       card, invoices and cancellation (Stripe Customer Portal; its link is a
+                                       personal, short-lived login: printed only with --no-browser)
   clamux remote subscribe --plan basic|pro
                                        change the plan of your subscription`;
 
@@ -160,6 +163,12 @@ async function link(args: string[]): Promise<void> {
   }
 }
 
+/** Tests: a shorter checkout poll; at least 1 s (the relay allows 30 a minute), anything invalid means the default. */
+function testPollMs(): number | undefined {
+  const n = Number(process.env.CLAMUX_TEST_SUBSCRIBE_POLL_MS);
+  return Number.isFinite(n) && n > 0 ? Math.max(1000, n) : undefined;
+}
+
 export async function runRemote(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
   try {
@@ -169,8 +178,9 @@ export async function runRemote(argv: string[]): Promise<void> {
       case "logout":
         return await logout(rest);
       case "pair": {
+        const { values } = parseArgs({ args: rest, options: { "show-link": { type: "boolean" } } });
         const { pair } = await import("./commands.js");
-        const code = await pair(print);
+        const code = await pair(print, { showLink: Boolean(values["show-link"]) });
         if (code !== 0) process.exit(code);
         return;
       }
@@ -196,7 +206,7 @@ export async function runRemote(argv: string[]): Promise<void> {
         const code = await subscribe({
           ...(positionals[0] !== undefined ? { plan: positionals[0] } : {}), manage: Boolean(values.manage),
           ...(values.plan !== undefined ? { change: values.plan } : {}), noBrowser: Boolean(values["no-browser"]),
-          ...(process.env.CLAMUX_TEST_SUBSCRIBE_POLL_MS ? { pollMs: Math.max(50, Number(process.env.CLAMUX_TEST_SUBSCRIBE_POLL_MS)) } : {}),
+          ...(testPollMs() !== undefined ? { pollMs: testPollMs() as number } : {}),
         }, print);
         if (code !== 0) process.exit(code);
         return;

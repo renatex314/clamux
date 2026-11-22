@@ -111,6 +111,9 @@ How the tests isolate themselves (copy this for new tests):
   control socket (starting a temporary link if none runs). The link answers IKpsk2; after the user's yes it sends
   msg2 and waits (30 s) for the phone's first transport message `{"v":1,"ack":true}` (proof of the psk, protocol
   v1 §4); only then `POST /v1/pairings` and the pin. No/bad ack: nothing confirmed or pinned.
+  `pair` asks the link first (`pair-begin`): a pairing in progress is refused before any window or QR; when the
+  `pair` client disconnects mid-pairing, the link ends it and closes the window on the relay.
+  `--show-link` (opt-in) also prints the `clamux://pair` link with a "one-time secret, do not share" warning.
   The handshake's `destroy()` zeroes psk/ephemeral/state at the end. `devices revoke` unpins first, tells the link
   (`revoked` on the control socket) to drop the open channel, then the relay. `instances [release]`.
 - Autostart (`src/remote/autostart.ts`, `remote enable --autostart|disable`): launchd / systemd --user / Task
@@ -125,12 +128,16 @@ How the tests isolate themselves (copy this for new tests):
 - Push (`src/remote/push.ts`, protocol v1 §6/§6.1): working -> idle ("done") and -> waiting from a session poll that
   also notices a state that began again between polls; Noise_K `push||instance||device`, 256-byte padded plaintext,
   `POST /v1/push {device,c,runId}`; seq = max(last+1, now ms) allocated and saved in devices.json under its lock
-  before sending; no push to a device with an open KK channel. 202/204 have an empty body (`relayCall` accepts it).
+  before sending; no push to a device with an open KK channel. After a 409 `no_fcm_token`, no push to that device
+  until it connects again or 1 h passes. 202/204 have an empty body (`relayCall` accepts it).
   One push per (session, kind) per 10 s; a delegation that ends in the same idle period is no "done". A push 404
   never unpins: it marks the device `relayUnknown` (no more pushes; shown by `devices`), cleared by the next KK.
 - Subscription (`clamux remote subscribe [basic|pro] | --manage | --plan p`, protocol v1 §0.2, `commands.ts`):
-  Checkout/Portal addresses must be https on `stripe.com`/`*.stripe.com`, default port; polls the checkout status
-  every 1.5 s (429 Retry-After respected, 5xx backoff), refreshes the token when active.
+  Checkout must be https on `checkout.stripe.com`, the Portal on `billing.stripe.com` (default port, no userinfo).
+  The Portal link is a personal, short-lived login: printed only with `--no-browser` (with a warning), never when
+  the browser opens it. Polls the checkout status every 1.5 s (429 Retry-After respected, 5xx backoff), refreshes
+  the token when active. `CLAMUX_TEST_SUBSCRIBE_POLL_MS` (≥ 1000) and `CLAMUX_TEST_PUSH_GROUP_MS` must be finite
+  and positive, else the default.
 - Doorbell (`src/remote/wake.ts`, protocol v1 §3.2, ADR 0002 §3): `startWakeListener()` is a standalone module the
   link wires in (relay custom token -> Identity Toolkit ID token -> RTDB `text/event-stream`; polling fallback after
   5 min; closes when the lease signal aborts). Firebase settings: `remote.json` `firebase.{apiKey,rtdbUrl,...}` or

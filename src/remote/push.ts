@@ -18,6 +18,9 @@ import { RelayHttpError, relayCall } from "./relay.js";
 /** At most one push per (session, kind) per this interval. */
 export const PUSH_GROUP_MS = 10_000;
 
+/** After a 409 no_fcm_token, at most one more try per this interval unless the device connects (protocol v1 §6.1). */
+export const NO_FCM_RETRY_MS = 60 * 60_000;
+
 /** Plaintext is padded with spaces to exactly this (protocol v1 §6). */
 export const PUSH_PLAINTEXT = 256;
 
@@ -74,6 +77,8 @@ const sleep = (ms: number, signal: AbortSignal) =>
 export class Pusher {
   /** Per device: no push before this time (Retry-After of a 429). */
   private readonly pausedUntil = new Map<string, number>();
+  /** 409 no_fcm_token: no push to that device until it connects again (the app then sends its token) or 1 h passes. */
+  private readonly noFcmUntil = new Map<string, number>();
   /** One chain per device keeps its pushes in seq order. */
   private readonly queues = new Map<string, Promise<void>>();
   private noEntitlementLogged = false;
@@ -96,6 +101,8 @@ export class Pusher {
     while (!this.o.signal.aborted) {
       try {
         const now = Date.now();
+        // A device that connected (KK) since its 409 no_fcm_token has had the chance to send its token: try it again.
+        for (const id of [...this.noFcmUntil.keys()]) if (this.o.isConnected?.(id)) this.noFcmUntil.delete(id);
         const next = new Map<string, { state: SessionState; since: number }>();
         for (const s of cx.list()) {
           const cur = { state: s.state, since: now - s.ageS * 1000 };
@@ -135,7 +142,11 @@ export class Pusher {
       .then(() => [...loadPinnedDevices(this.o.linkDir).values()].filter((d) => !d.relayUnknown).map((d) => d.deviceId))
       .then((ids) => {
         for (const id of ids) {
-          if (this.o.isConnected(id)) continue;
+          if (this.o.isConnected(id)) {
+            this.noFcmUntil.delete(id); // the app is open: it registers its FCM token, so try again next time
+            continue;
+          }
+          if ((this.noFcmUntil.get(id) ?? 0) > Date.now()) continue;
           const prev = this.queues.get(id) ?? Promise.resolve();
           const next = prev.then(() => this.sendOne(id, kind, session, group)).catch(() => {});
           this.queues.set(id, next);
@@ -179,7 +190,8 @@ export class Pusher {
             forced = true;
             continue;
           case "no_fcm_token":
-            return this.o.log(`link: push skipped (device ${deviceId} has notifications off)`); // until the next one
+            this.noFcmUntil.set(deviceId, Date.now() + NO_FCM_RETRY_MS);
+            return this.o.log(`link: push skipped (device ${deviceId} has notifications off); not trying again until it connects`);
           case "rate_limited":
             this.pausedUntil.set(deviceId, Date.now() + Math.min(3_600_000, (e.retryAfterSeconds ?? 60) * 1000));
             return this.o.log(`link: push rate-limited (device ${deviceId}); paused`);

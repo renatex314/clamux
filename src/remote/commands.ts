@@ -43,7 +43,7 @@ export const PAIR_IN_SESSION_MESSAGE =
  * one if none is running: the link owns the only relay connection this instance may have), asks the user when a
  * phone answers, and reports the result.
  */
-export async function pair(print: Print, opts: { input?: NodeJS.ReadableStream; tty?: boolean } = {}): Promise<number> {
+export async function pair(print: Print, opts: { input?: NodeJS.ReadableStream; tty?: boolean; showLink?: boolean } = {}): Promise<number> {
   if (process.env.CLAMUX_NAME) throw new RemoteError("INVALID", PAIR_IN_SESSION_MESSAGE);
   const input: NodeJS.ReadableStream = opts.input ?? process.stdin;
   // Anything typed before the question (a stray "y" + Enter while waiting) must not answer it: drop it.
@@ -71,32 +71,60 @@ export async function pair(print: Print, opts: { input?: NodeJS.ReadableStream; 
 
   let windowOpen = false;
   const psk = crypto.randomBytes(32);
+  let sock: import("node:net").Socket | null = null;
   try {
-    // 2. The window, then the QR.
+    // 2. Ask the link first: a pairing already in progress fails here, before any window or QR (QA M1 B4).
+    sock = await connectLink(LINK_DIR);
+    if (!sock) throw new RemoteError("UNREACHABLE", "the link stopped; run `clamux remote link run` and try again");
+    const s = sock;
+    const inbox: Msg[] = [];
+    let wake: (() => void) | null = null;
+    let closed = false;
+    s.on("close", () => { closed = true; wake?.(); });
+    readMessages(s, (m) => { inbox.push(m); wake?.(); }, MAX_CONTROL_LINE);
+    const next = async (): Promise<Msg> => {
+      while (inbox.length === 0) {
+        if (closed) return { t: "pair-failed", reason: "the link stopped" };
+        await new Promise<void>((r) => (wake = r));
+        wake = null;
+      }
+      return inbox.shift() as Msg;
+    };
+    sendLine(s, { t: "pair-begin" });
+    const reserved = await next();
+    if (reserved.t !== "pair-reserved") {
+      print(`Not paired: ${printable(String(reserved.reason ?? "the link refused"), 200)}`);
+      return 1;
+    }
+
+    // 3. The window, handed to the link; the QR only once the link holds it.
     const w = (await relayCall(cfg.relayUrl, "/v1/instances/me/pairing-window", { method: "POST", token: await token() })).json as { windowId?: unknown; expiresAt?: unknown };
     if (typeof w?.windowId !== "string" || !UUID.test(w.windowId) || typeof w.expiresAt !== "string") throw new RemoteError("UNREACHABLE", "the relay sent an unexpected pairing window");
     windowOpen = true;
-    const { renderUnicodeCompact } = await import("uqr");
-    print("Scan this code with the clamux app (valid for 5 minutes, once):");
-    print("");
-    print(renderUnicodeCompact(pairingUrl(identity.clientId, identity.keyPair.publicKey, psk, cfg.relayUrl), { border: 2 }));
-    print(`This computer's key: ${fingerprint(identity.keyPair.publicKey)}  (the app shows the same)`);
-    print("Waiting for the phone...");
-
-    // 3. Hand it to the link and wait for a phone.
-    const sock = await connectLink(LINK_DIR);
-    if (!sock) throw new RemoteError("UNREACHABLE", "the link stopped; run `clamux remote link run` and try again");
-    sendLine(sock, { t: "pair", windowId: w.windowId, psk: b64u(psk), expiresAt: w.expiresAt });
+    const link = pairingUrl(identity.clientId, identity.keyPair.publicKey, psk, cfg.relayUrl);
+    sendLine(s, { t: "pair", windowId: w.windowId, psk: b64u(psk), expiresAt: w.expiresAt });
     psk.fill(0);
-    const result = await new Promise<Msg>((resolve) => {
-      sock.on("close", () => resolve({ t: "pair-failed", reason: "the link stopped" }));
-      readMessages(sock, (m) => {
-        if (m.t === "pair-request") {
-          void confirm(m as unknown as PairingRequest, input, print, Date.parse(String(w.expiresAt)), discard).then((yes) => sendLine(sock, { t: "pair-answer", accept: yes }));
-        } else if (m.t === "pair-done" || m.t === "pair-failed") resolve(m);
-      }, MAX_CONTROL_LINE);
-    });
-    sock.destroy();
+    let result = await next();
+    if (result.t === "pair-ready") {
+      const { renderUnicodeCompact } = await import("uqr");
+      print("Scan this code with the clamux app (valid for 5 minutes, once):");
+      print("");
+      print(renderUnicodeCompact(link, { border: 2 }));
+      if (opts.showLink) {
+        print("No camera? In the app, choose \"Paste the link\" and paste this. It holds a one-time secret valid for 5 minutes:");
+        print("do not share it, paste it only into your own clamux app.");
+        print(`  ${link}`);
+      }
+      print(`This computer's key: ${fingerprint(identity.keyPair.publicKey)}  (the app shows the same)`);
+      print("Waiting for the phone...");
+      // 4. Wait for a phone.
+      for (;;) {
+        result = await next();
+        if (result.t === "pair-request") {
+          void confirm(result as unknown as PairingRequest, input, print, Date.parse(String(w.expiresAt)), discard).then((yes) => sendLine(s, { t: "pair-answer", accept: yes }));
+        } else if (result.t === "pair-done" || result.t === "pair-failed") break;
+      }
+    }
     if (result.t === "pair-done") {
       windowOpen = false; // the relay closed it when it recorded the pairing
       print(`Paired with "${printable(String(result.label), 64)}". The app can now see this computer's sessions.`);
@@ -106,6 +134,7 @@ export async function pair(print: Print, opts: { input?: NodeJS.ReadableStream; 
     print(reason === "refused" ? "Not paired." : reason === "timeout" ? "No phone paired in time; run `clamux remote pair` again." : `Not paired: ${reason}`);
     return 1;
   } finally {
+    sock?.destroy();
     input.removeListener("data", discard);
     input.pause(); // a flowing stdin would keep the process alive
     psk.fill(0);
@@ -225,8 +254,11 @@ export async function releaseInstance(id: string, print: Print): Promise<void> {
 const PLANS = new Set(["basic", "pro"]);
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Billing pages come from the relay: only Stripe's own https hosts are opened or printed. */
-function stripeUrl(v: unknown, what: string): string {
+/**
+ * Billing pages come from the relay: only Stripe's own https host for that page (checkout.stripe.com for Checkout,
+ * billing.stripe.com for the Customer Portal), default port, is opened or printed.
+ */
+function stripeUrl(v: unknown, what: string, host: "checkout.stripe.com" | "billing.stripe.com"): string {
   let u: URL;
   try {
     u = new URL(String(v));
@@ -234,20 +266,31 @@ function stripeUrl(v: unknown, what: string): string {
     throw new RemoteError("UNREACHABLE", `the relay sent an invalid ${what} address`);
   }
   const h = u.hostname.toLowerCase();
-  if (u.protocol !== "https:" || u.port !== "" || !(h === "stripe.com" || h.endsWith(".stripe.com"))) {
+  if (u.protocol !== "https:" || u.port !== "" || h !== host || u.username !== "" || u.password !== "") {
     throw new RemoteError("UNREACHABLE", `the relay sent a ${what} address that is not Stripe's`);
   }
   return u.toString();
 }
 
-async function show(url: string, noBrowser: boolean, what: string, print: Print): Promise<void> {
+/**
+ * `personal`: the address itself signs you in (the Customer Portal link is a short-lived login to your billing
+ * account), so it is printed only when asked (--no-browser), with a warning, and never when a browser is opened.
+ */
+async function show(url: string, noBrowser: boolean, what: string, print: Print, personal = false): Promise<void> {
   if (noBrowser) {
     print(`Open this address in a browser to ${what}:`);
-  } else {
-    const { openBrowser } = await import("./oauth.js");
-    openBrowser(url);
-    print(`Opening your browser to ${what}. If it does not open, visit:`);
+    print(`  ${url}`);
+    if (personal) print("This link is personal and valid for a short time: it opens your billing account. Do not share it.");
+    return;
   }
+  const { openBrowser } = await import("./oauth.js");
+  openBrowser(url);
+  if (personal) {
+    print(`Opening the billing portal in your browser to ${what}.`);
+    print("If it does not open, run `clamux remote subscribe --manage --no-browser` to get the (personal, short-lived) link.");
+    return;
+  }
+  print(`Opening your browser to ${what}. If it does not open, visit:`);
   print(`  ${url}`);
 }
 
@@ -276,7 +319,7 @@ export async function subscribe(o: SubscribeOptions, print: Print): Promise<numb
   if (o.manage) {
     try {
       const r = await call("/v1/billing/portal", { method: "POST" });
-      await show(stripeUrl(r?.url, "billing portal"), Boolean(o.noBrowser), "manage your subscription (card, invoices, cancellation)", print);
+      await show(stripeUrl(r?.url, "billing portal", "billing.stripe.com"), Boolean(o.noBrowser), "manage your subscription (card, invoices, cancellation)", print, true);
       return 0;
     } catch (e) {
       if (!(e instanceof RelayHttpError)) throw e;
@@ -321,7 +364,7 @@ export async function subscribe(o: SubscribeOptions, print: Print): Promise<numb
     const id = String(r?.sessionId ?? "");
     if (!/^cs_[A-Za-z0-9_]{1,200}$/.test(id)) throw new RemoteError("UNREACHABLE", "the relay sent an unexpected checkout");
     const exp = Date.parse(String(r?.expiresAt ?? ""));
-    session = { id, url: stripeUrl(r?.url, "checkout"), expiresAt: Number.isNaN(exp) ? Date.now() + 24 * 3600_000 : exp };
+    session = { id, url: stripeUrl(r?.url, "checkout", "checkout.stripe.com"), expiresAt: Number.isNaN(exp) ? Date.now() + 24 * 3600_000 : exp };
   } catch (e) {
     if (!(e instanceof RelayHttpError)) throw e;
     if (e.errorCode === "already_subscribed") {

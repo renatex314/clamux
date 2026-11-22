@@ -576,6 +576,13 @@ describe("link: doorbell, pushes, entitlement", { timeout: 240_000 }, () => {
     };
     await turn({ [a.id]: ["409:no_fcm_token"] }, { [a.id]: 1, [b.id]: 1 });
     assert.equal(count(a.id), 1, "no_fcm_token: not retried");
+    await turn({}, { [b.id]: 1 });
+    assert.equal(count(a.id), 0, "no_fcm_token: no new call for that device until it connects (or 1 h)");
+    assert.match(link.out, /not trying again until it connects/);
+    await connect(a);
+    await sleep(1500); // seen connected by the session poll
+    a.ws.close();
+    await sleep(500);
     await turn({ [a.id]: ["429:rate_limited:3600"] }, { [a.id]: 1, [b.id]: 1 });
     await turn({}, { [b.id]: 1 });
     assert.equal(count(a.id), 0, "a is paused by its Retry-After");

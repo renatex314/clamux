@@ -92,7 +92,10 @@ export class Channels {
         this.channels.set(deviceId, { kind: "open", transport: transportOf(ch.hs), rpc: new RpcConnection(), queue: Promise.resolve(), pending: 0 });
         this.events.log("channel_open", deviceId);
         // A working KK proves the pairing: drop a "the relay does not recognize it" mark left by a push's 404.
-        if (ch.relayUnknown) void updatePinnedDevices(this.linkDir, (d) => { const x = d.get(deviceId); if (x) delete x.relayUnknown; }).catch(() => {});
+        if (ch.relayUnknown) {
+          void updatePinnedDevices(this.linkDir, (d) => { const x = d.get(deviceId); if (x) delete x.relayUnknown; })
+            .catch(() => this.events.log("relay_unknown_mark_not_cleared", deviceId)); // pushes stay off until the next KK
+        }
       } catch {
         // Wrong static key (not the pinned one), wrong prologue, bad payload: no channel, nothing sent back.
         this.channels.set(deviceId, { kind: "dead" });
