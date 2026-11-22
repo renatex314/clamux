@@ -46,6 +46,7 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
                                   start every Claude Code session with --dangerously-skip-permissions
   clamux notify                   show a test desktop notification (and why it failed, if it did)
   clamux setup [--remove]         register the MCP server and a usage skill with Claude Code and agy
+  clamux remote login|logout      remote access from the clamux-mobile app (opt-in; see clamux remote help)
 
 Status comes from lifecycle hooks (loaded per session via \`claude --settings\` for Claude Code,
 and \`~/.gemini/config/hooks.json\` for Antigravity CLI).`;
@@ -239,6 +240,10 @@ async function main(): Promise<void> {
         : "the notification failed (see above)");
       if (!r.ok) process.exit(1);
       return;
+    }
+    case "remote": { // opt-in remote access: loaded only here
+      const { runRemote } = await import("./remote/cli.js");
+      return runRemote(rest);
     }
     case "mcp": {
       const { runMcp } = await import("./mcp.js");

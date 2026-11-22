@@ -11,6 +11,10 @@ export const RUN_DIR = path.join(HOME_DIR, "run");
 /** One record per session that can be resumed after its host process is gone. */
 export const SAVED_DIR = path.join(HOME_DIR, "saved");
 export const SETTINGS = path.join(HOME_DIR, "settings.json");
+/** Remote access (`clamux remote ...`): the instance key and relay tokens. Only exists after `clamux remote login`. */
+export const LINK_DIR = path.join(HOME_DIR, "link");
+/** Remote access settings (relay URL, OAuth client); environment variables override it. */
+export const REMOTE_CONFIG = path.join(HOME_DIR, "remote.json");
 
 export const registryFile = (name: string) => path.join(RUN_DIR, `${name}.json`);
 export const configFile = (name: string) => path.join(RUN_DIR, `${name}.cfg`);

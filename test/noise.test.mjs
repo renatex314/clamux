@@ -425,12 +425,13 @@ describe("loading", () => {
     return [...seen];
   }
 
-  test("the CLI and the SDK never load the Noise module or @noble statically", () => {
+  test("the CLI and the SDK never load the Noise module, @noble or the remote login code statically", () => {
     for (const entry of ["dist/cli.js", "dist/index.js"]) {
       for (const f of staticClosure(path.join(root, entry))) {
         const src = fs.readFileSync(f, "utf8");
         assert.ok(!src.includes("@noble/"), `${path.relative(root, f)} (from ${entry}) imports @noble`);
         assert.ok(!/remote\/noise/.test(src), `${path.relative(root, f)} (from ${entry}) imports the Noise module`);
+        assert.ok(!src.includes("code_challenge_method"), `${path.relative(root, f)} (from ${entry}) loads the remote login code`);
       }
     }
   });

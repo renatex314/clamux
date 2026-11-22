@@ -123,13 +123,33 @@ helpers, e.g. `src/link/secure-fs.ts`:
 - `writeSecret(file, data)`: `writeFileSync(tmp, data, { mode: 0o600, flag: "wx" })`, then `renameSync` (the
   existing atomic-write pattern, `src/status.ts:68-70`, plus a mode; the temp name must not end in `.json`).
 - On read, refuse (or fix and warn) if the file is group/world-readable (`stat.mode & 0o077`), like ssh does.
-- **Windows**: POSIX modes are ignored. `%USERPROFILE%\.clamux` is protected by the profile ACL only. Hardening
-  (DPAPI via a small native module, or the credential manager through `keytar`-like bindings) is a follow-up; the
-  ADR already plans Keychain/libsecret "later".
+- **Windows**: POSIX modes are ignored. Whenever `clamux remote` uses `LINK_DIR` (new or already there; once per
+  process) it runs `%SystemRoot%\System32\icacls.exe <dir> /inheritance:r /grant:r *<SID>:(OI)(CI)F`: inherited
+  entries removed, full control only for the current user's SID (from `%SystemRoot%\System32\whoami.exe /user`;
+  falls back to `%USERDOMAIN%\%USERNAME%`), inherited by what is created inside. If it fails the command stops
+  (`src/remote/windows.ts`, `src/remote/secure-fs.ts`). System tools are always run by absolute path: Windows may
+  look in the current directory first, where a cloned repository could plant an `icacls.exe`. This path is guarded by platform and not run by the test suite (macOS/Linux only so
+  far). Files are still not encrypted at rest: DPAPI or the credential manager is a follow-up, like
+  Keychain/libsecret on the other systems.
 - Tests: everything sits under the temp `HOME` (`test/sdk.test.mjs:11-29`), so no credential can reach the real
   `~/.clamux`. Add a test that `LINK_DIR` files are 0600/0700 (skip on win32).
 
 Never log or print the private key, tokens, or the pairing `psk`.
+
+**Implemented in m1-cli-login** (`src/remote/secure-fs.ts`): directory 0700 (owner checked), files 0600 written
+atomically; reads refuse symlinks (`O_NOFOLLOW`), non-regular files, files of another owner and files others can
+read; `remote.json` that others can change is refused. Accepted risks, reviewed in the m1-cli-login security
+review:
+- A refresh whose answer is lost twice (the retry too) leaves the old token on disk; presented again after the
+  relay's 20 s grace window it counts as reuse, the relay revokes the session and the user logs in again.
+- Taking over an abandoned `refresh.lock` (only after a crash) is a rename-then-check; if a third process creates
+  a new lock in the microseconds between, two processes can believe they hold it. The relay's refresh rotation
+  stays consistent (at most one live token per family); the loser sees `SESSION_ENDED`.
+- Windows: protection is the directory ACL above; no POSIX mode checks on read.
+- Opening the browser passes the authorization URL (with `state`, the PKCE challenge and the `nonce`, none of which
+  is a credential) on the `open`/`xdg-open`/`rundll32` command line, visible to other local users in the process
+  list for a moment. Without the code (which only reaches our 127.0.0.1 listener) and the verifier (never leaves
+  the process) they cannot complete the login.
 
 ## 4. How the link reads states and runs operations
 

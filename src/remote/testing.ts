@@ -1,0 +1,10 @@
+/**
+ * TEST ONLY: internals of `clamux remote` for unit tests (PKCE, the refresh lock across processes). Built only by
+ * tsup.test.config.ts into dist-test/; src/ never imports it.
+ */
+export { browserCommand, loopbackLogin, pkcePair } from "./oauth.js";
+export { currentUserSid, icaclsArgv, restrictDir, system32 } from "./windows.js";
+export { getAccessToken, loadSession, saveSession, withSessionLock, SESSION_ENDED_MESSAGE } from "./session.js";
+export { loginNonce } from "./identity.js";
+export { RemoteError } from "./errors.js";
+export { REFRESH_TIMEOUT_MS } from "./relay.js";

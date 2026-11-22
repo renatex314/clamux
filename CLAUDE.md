@@ -85,6 +85,17 @@ How the tests isolate themselves (copy this for new tests):
 - `src/remote/noise/testing.ts` (fixed ephemerals) is built only by `tsup.test.config.ts` into `dist-test/`
   (`npm run build:test`, part of `npm test`; gitignored, not in `files`). `src/` never imports it, and
   `src/remote/noise/index.ts` exports only types and factories, so the published build cannot fix an ephemeral.
+- Login (`src/remote/{cli,config,oauth,relay,session,identity,secure-fs}.ts`): everything under `LINK_DIR`
+  (`$CLAMUX_HOME/link/`) goes through `secure-fs.ts` (dir 0700, files 0600, atomic writes; files others can read are
+  refused). Tokens, codes, the PKCE verifier and ID tokens are never printed or logged; errors that are not a
+  `RemoteError` are shown only by type; outside text goes through `printable()`. Refresh only through
+  `getAccessToken()` (serialized, one call; one immediate retry only when no answer arrived). The identity is created
+  and re-checked under the session lock.
+- No real OAuth client or relay exists yet: `remote.json` / `CLAMUX_RELAY_URL`, `CLAMUX_GOOGLE_CLIENT_ID`,
+  `CLAMUX_GOOGLE_CLIENT_SECRET`, `CLAMUX_OAUTH_{AUTH,TOKEN}_URL`; `CLAMUX_BROWSER=none` skips opening a browser.
+  No device flow (Google puts no `nonce` in it): `--no-browser` prints the link and takes the pasted callback address.
+  Plain `http://` is accepted only for 127.0.0.1/localhost. `test/remote-login.test.mjs` runs fake Google and relay
+  servers on 127.0.0.1.
 
 ## Known flaky test
 
