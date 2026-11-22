@@ -125,6 +125,8 @@ class Link {
   private pairing: { session: PairingSession; sock: net.Socket; answer: ((yes: boolean) => void) | null } | null = null;
   /** `clamux remote pair` that asked first (`pair-begin`), before it opens a window and draws a QR. */
   private pairReserved: net.Socket | null = null;
+  /** DELETEs of a pairing window in flight (the `pair` went away): no new pairing until they are done. */
+  private pairWindowClosing = 0;
   /** Aborted when the lease is ours no more (or the link stops): the doorbell and the pushes end with it. */
   private readonly leaseAbort = new AbortController();
   private wake: WakeListener | null = null;
@@ -154,6 +156,7 @@ class Link {
       log: (event, deviceId) => {
         this.print(`link: ${event.replace(/_/g, " ")} (device ${deviceId})`);
       },
+      audit: (line, deviceId) => this.print(`link: ${line} (device ${deviceId})`),
     });
   }
 
@@ -438,7 +441,8 @@ class Link {
    */
   onLocal(m: Msg, sock: net.Socket): void {
     const UUIDV = UUID;
-    const busy = () => this.pairing !== null || (this.pairReserved !== null && this.pairReserved !== sock && !this.pairReserved.destroyed);
+    const busy = () => this.pairing !== null || this.pairWindowClosing > 0 ||
+      (this.pairReserved !== null && this.pairReserved !== sock && !this.pairReserved.destroyed);
     if (m.t === "pair-begin") {
       // Asked before any window or QR exists, so a second `pair` fails before it shows a code nobody can use.
       if (busy()) return sendLine(sock, { t: "pair-failed", reason: "another pairing is in progress" });
@@ -481,11 +485,15 @@ class Link {
       // relay, so the next `pair` works at once and the QR shown is worth nothing (QA M1 B4).
       sock.once("close", () => {
         if (this.pairing !== p) return; // it already ended; `pair` closed the window itself
+        // Still "in progress" until the DELETE is done: a new `pair` must not open its window first (the DELETE
+        // would then close the new one; the relay keeps one window per instance).
+        this.pairWindowClosing++;
         p.session.end({ ok: false, reason: "cancelled" });
         void this.token()
           .then((token) => relayCall(this.cfg.relayUrl, "/v1/instances/me/pairing-window", { method: "DELETE", token }))
           .then(() => this.print("link: pairing window closed (the pair command went away)"))
-          .catch(() => this.print("link: could not close the pairing window; it expires by itself"));
+          .catch(() => this.print("link: could not close the pairing window; it expires by itself"))
+          .finally(() => this.pairWindowClosing--);
       });
       return sendLine(sock, { t: "pair-ready" });
     }

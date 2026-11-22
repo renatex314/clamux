@@ -4,13 +4,20 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 // Like Claude, the transcript exists once a conversation does (FAKE_NO_TRANSCRIPT=1 simulates one that never started).
 const transcript = path.join(process.env.HOME ?? ".", "fake.jsonl");
 if (process.env.FAKE_NO_TRANSCRIPT !== "1") fs.writeFileSync(transcript, "");
 
+// A session started by the remote link has no CLAMUX_* from the test (the link scrubs them): use this tree's build.
+const cli = process.env.CLAMUX_CLI ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js");
+// FAKE_ENV_DIR: write this process's environment there (the clean-environment test of remote `create`).
+if (process.env.FAKE_ENV_DIR) {
+  fs.writeFileSync(path.join(process.env.FAKE_ENV_DIR, `${process.env.CLAMUX_NAME ?? process.pid}.json`), JSON.stringify(process.env));
+}
 const hook = (event) =>
-  spawnSync(process.execPath, [process.env.CLAMUX_CLI, "hook"], {
+  spawnSync(process.execPath, [cli, "hook"], {
     input: JSON.stringify({
       // --fork-session: like Claude, the forked conversation gets an id of its own.
       hook_event_name: event, session_id: process.argv.includes("--fork-session") ? `fake-fork-${process.pid}` : "fake-1", cwd: process.cwd(),

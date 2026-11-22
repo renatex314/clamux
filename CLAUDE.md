@@ -99,21 +99,32 @@ How the tests isolate themselves (copy this for new tests):
 
 - Link (`src/remote/{link,lease,channels,rpc,devices}.ts`, `clamux remote link run|stop|status`): one WebSocket
   `mode=link` for all devices, frames = 16-byte device id + Noise message (protocol v1 §3.1); one KK channel per
-  device, keyed to the pinned key in `devices.json` (re-read on every `peer up`); RPC read-only for now (other ops
-  DENIED). The link scrubs every `CLAMUX_*` but `CLAMUX_HOME` from its environment, uses `screen()` never `attach`,
+  device, keyed to the pinned key in `devices.json` (re-read on every `peer up`). The link scrubs every `CLAMUX_*` but `CLAMUX_HOME` from its environment, uses `screen()` never `attach`,
   never takes a lease over by itself (only `--takeover`, first attempt only), and logs metadata only. Nothing a
   frame, a control message or a bad `devices.json` does may throw out of the link (fail closed per channel).
   `link status|stop` and "one link per CLAMUX_HOME" go through its control socket (`control.ts`), never a pid.
   `ws` (pinned) is imported lazily.
   `test/remote-link.test.mjs` runs a fake relay and fake devices (dist-test Noise against the published one).
+- RPC (`src/remote/rpc.ts`, protocol v1 §5, ADR 0002 §4): strict schemas (unknown fields -> BAD_REQUEST), ops outside
+  the allow-list -> DENIED (never `forget`/`clean`/`attach`/`clone`). `send`: ≤ 16,000 chars, CR LF/CR -> LF, tab ->
+  4 spaces, any other control char or lone surrogate refused; BUSY while working/waiting unless `force: true`
+  (BUSY only means that; more than 16 requests in flight on a channel get RATE).
+  `press`: named keys of `PRESS_KEYS` only, ≤ 16. `create`: only `name|group|dir|agent`; `dir` absolute, no `.`/`..`
+  segment, existing, realpath inside the home or the group's own dir; default the group's dir, else the home; the
+  session inherits the link's scrubbed environment (the integration test checks it). `subscribe {states, screen}`:
+  one subscription (so one screen) per channel, polled every 500 ms, a screen event only when it changed; stopped by
+  `unsubscribe` and whenever the channel goes away. Errors carry fixed messages (no local text). The link logs
+  `rpc <op> [<session>]: ok|<code>` for actions and failures, never arguments. An action is never repeated.
 - Pairing (`src/remote/{pairing,commands}.ts`, `clamux remote pair`): refuses inside a clamux session; opens the
   window, draws the QR (`uqr`, pinned; the psk is never printed as text) and hands window + psk to the link over the
   control socket (starting a temporary link if none runs). The link answers IKpsk2; after the user's yes it sends
   msg2 and waits (30 s) for the phone's first transport message `{"v":1,"ack":true}` (proof of the psk, protocol
   v1 §4); only then `POST /v1/pairings` and the pin. No/bad ack: nothing confirmed or pinned.
   `pair` asks the link first (`pair-begin`): a pairing in progress is refused before any window or QR; when the
-  `pair` client disconnects mid-pairing, the link ends it and closes the window on the relay.
-  `--show-link` (opt-in) also prints the `clamux://pair` link with a "one-time secret, do not share" warning.
+  `pair` client disconnects mid-pairing, the link ends it and closes the window on the relay. The reservation holds
+  until that DELETE is done (link side: `pairWindowClosing`; `pair` side: it closes its link socket after its DELETE).
+  `--show-link` (opt-in) also prints the `clamux://pair` link with a "one-time secret, do not share" warning; it is
+  refused with `CLAUDECODE` set (inside Claude Code the output goes to the conversation).
   The handshake's `destroy()` zeroes psk/ephemeral/state at the end. `devices revoke` unpins first, tells the link
   (`revoked` on the control socket) to drop the open channel, then the relay. `instances [release]`.
 - Autostart (`src/remote/autostart.ts`, `remote enable --autostart|disable`): launchd / systemd --user / Task

@@ -246,6 +246,7 @@ class FakeDevice {
     }
     const msg = JSON.parse(dec.decode(this.transport.decrypt(bytes)));
     this.received = (this.received ?? 0) + 1;
+    if (typeof msg.ev === "string") return (this.events ??= []).push({ ...msg, at: Date.now() });
     const p = this.pending.get(msg.id ?? null) ?? this.pending.get("any");
     if (!p) return;
     if ("chunk" in msg) {
@@ -290,7 +291,11 @@ const ENV = {
   CLAMUX_RELAY_URL: relayUrl, CLAMUX_GOOGLE_CLIENT_ID: "test-client",
   // Session variables a link must drop (ADR 0002 §4): harmless here, checked by the scrubEnv test.
   CLAMUX_NAME: "some-session", CLAMUX_ID: "abc123", CLAMUX_TEST_EXIT_DELAY_MS: "1",
+  CLAMUX_NOTIFY: "1", CLAMUX_LEAK_CANARY: "must-not-reach-a-session", CLAUDECODE: "1",
+  // Sessions the link creates: slow turns (BUSY tests) and their environment written to envDir.
+  FAKE_WORK_MS: "2500", FAKE_ENV_DIR: path.join(tmp, "envs"),
 };
+fs.mkdirSync(ENV.FAKE_ENV_DIR);
 const outputs = [];
 const links = [];
 function startLink(args = []) {
@@ -384,11 +389,11 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     assert.ok(relay.linkFramesOut.every((f) => f.to === A.id));
   });
 
-  test("ops not enabled yet, unknown ops, bad args and repeated ids are refused", async () => {
-    for (const op of ["send", "press", "create", "kill", "resume", "rename", "subscribe", "markRead"]) {
+  test("ops outside the allow-list (forget, clean, attach, clone, exec), unknown ops, bad args and repeated ids are refused", async () => {
+    for (const op of ["forget", "clean", "attach", "clone", "exec", "setGroup", "addAccount"]) {
       assert.equal((await A.rpc(op, { name: "s1" })).error.code, "DENIED", op);
     }
-    assert.equal((await A.rpc("exec", {})).error.code, "DENIED");
+    assert.ok(cx.get("s1"), "nothing was forgotten");
     assert.equal((await A.rpc("get", {})).error.code, "BAD_REQUEST");
     assert.equal((await A.rpc("get", { name: "../x" })).error.code, "BAD_REQUEST");
     assert.equal((await A.rpc("list", { extra: 1 })).error.code, "BAD_REQUEST");
@@ -397,6 +402,220 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     assert.equal((await A.rpc("list", {}, { id })).error.code, "BAD_REQUEST"); // repeated
     assert.equal((await A.rpc("list", {}, { id: id - 1 })).error.code, "BAD_REQUEST"); // going back
     assert.equal((await A.rpc(null, null, { raw: enc.encode("not json") })).error.code, "BAD_REQUEST");
+  });
+
+  // ---- M2 ops ----
+
+  test("create: only name/group/dir/agent; anything else (args, sessionId, account, flags) is BAD_REQUEST", async () => {
+    for (const extra of [{ claudeArgs: ["--dangerously-skip-permissions"] }, { args: ["--settings", "/x"] }, { sessionId: crypto.randomUUID() },
+      { account: "work" }, { notify: true }, { "--dangerously-skip-permissions": true }, { env: { A: "1" } }]) {
+      const r = await A.rpc("create", { name: "bad1", dir: tmp, ...extra });
+      assert.equal(r.error.code, "BAD_REQUEST", JSON.stringify(extra));
+    }
+    assert.equal((await A.rpc("create", { name: "bad1", agent: "bash" })).error.code, "BAD_REQUEST");
+    assert.equal(cx.get("bad1"), undefined);
+  });
+
+  test("create: dir must be absolute, existing, without . or .., inside the home or the group's folder", async () => {
+    const outside = fs.mkdtempSync("/tmp/clxo-");
+    const escape = path.join(tmp, "escape");
+    fs.symlinkSync(outside, escape);
+    try {
+      const code = async (dir) => (await A.rpc("create", { name: "bad2", dir })).error?.code;
+      assert.equal(await code("relative/dir"), "BAD_REQUEST");
+      assert.equal(await code(`${tmp}/bin/../bin`), "BAD_REQUEST");
+      assert.equal(await code(`${tmp}/./bin`), "BAD_REQUEST");
+      assert.equal(await code(path.join(tmp, "nope")), "BAD_REQUEST");
+      assert.equal(await code(outside), "DENIED");
+      assert.equal(await code(escape), "DENIED", "a symlink inside the home that points outside");
+      assert.equal(await code("/"), "DENIED");
+      assert.equal(cx.get("bad2"), undefined);
+      // The group's own folder (set locally) is allowed even outside the home; its defaults apply.
+      cx.setGroup("ext", { dir: outside, args: ["--model", "opus"] });
+      const g = await A.rpc("create", { name: "g1", group: "ext" }, { timeoutMs: 20_000 });
+      assert.equal(g.ok, true, JSON.stringify(g.error));
+      assert.equal(g.result.group, "ext");
+      assert.equal(fs.realpathSync(g.result.cwd), fs.realpathSync(outside));
+      await cx.waitForIdle("g1", { timeoutMs: 10_000 });
+      assert.match(await cx.screen("g1"), /ready args=.*--model opus/, "the group's args apply");
+      assert.equal((await A.rpc("create", { name: "g2", group: "nogroup" })).error.code, "NOT_FOUND");
+      await cx.kill("g1");
+      cx.forget("g1");
+      cx.removeGroup("ext");
+    } finally {
+      fs.rmSync(escape, { force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("create: the new session runs in a clean environment (no CLAMUX_* of the link or of a parent session)", async () => {
+    const r = await A.rpc("create", { name: "r1", dir: tmp }, { timeoutMs: 20_000 });
+    assert.equal(r.ok, true, JSON.stringify(r.error));
+    assert.equal(r.result.name, "r1");
+    assert.ok(!("transcriptPath" in r.result));
+    await cx.waitForIdle("r1", { timeoutMs: 10_000 });
+    const env = JSON.parse(fs.readFileSync(path.join(ENV.FAKE_ENV_DIR, "r1.json"), "utf8"));
+    const clamuxVars = Object.keys(env).filter((k) => k.startsWith("CLAMUX_")).sort();
+    // Only the session's own identity (set by its host); CLAMUX_HOME is not set in this test.
+    assert.deepEqual(clamuxVars.filter((k) => !["CLAMUX_ID", "CLAMUX_NAME", "CLAMUX_NOTIFY"].includes(k)), []);
+    assert.equal(env.CLAMUX_NAME, "r1", "its own name, not the link's parent session");
+    assert.notEqual(env.CLAMUX_ID, "abc123");
+    assert.ok(!Object.values(env).includes("must-not-reach-a-session"));
+    assert.equal(env.CLAUDECODE, undefined);
+    assert.equal(env.CLAMUX_RELAY_URL, undefined);
+    assert.equal((await A.rpc("create", { name: "r1", dir: tmp })).error.code, "BAD_REQUEST", "name taken");
+  });
+
+  test("send: text rules, BUSY while working, force only when asked; markRead; lastAnswer", async () => {
+    const send = (text, extra = {}) => A.rpc("send", { name: "r1", text, ...extra });
+    for (const bad of ["", "   \n ", "a\x1b[201~b", "bell\x07", "nul\x00", "del\x7f", "c1\x85", "x".repeat(16_001), "lone\ud800"]) {
+      assert.equal((await send(bad)).error.code, "BAD_REQUEST", JSON.stringify(bad.slice(0, 12)));
+    }
+    assert.equal(cx.get("r1").state, "idle", "nothing was typed");
+    assert.equal((await send("SECRET-PROMPT-qwerty\tindent")).ok, true);
+    await until(() => cx.get("r1").state === "working", 5000, "working");
+    const busy = await send("again");
+    assert.equal(busy.error.code, "BUSY");
+    assert.equal((await A.rpc("send", { name: "r1", text: "again", force: "yes" })).error.code, "BAD_REQUEST");
+    assert.equal((await send("forced", { force: true })).ok, true);
+    await until(() => cx.get("r1").state === "idle" && /answer: forced/.test(cx.peek("r1")), 15_000, "both turns done");
+    assert.match(await cx.screen("r1"), /answer: SECRET-PROMPT-qwerty {4}indent/, "a tab became four spaces");
+    await until(() => cx.get("r1").unread, 5000, "unread");
+    assert.equal((await A.rpc("markRead", { name: "r1" })).ok, true);
+    assert.equal(cx.get("r1").unread, false);
+    assert.equal((await A.rpc("lastAnswer", { name: "r1" })).ok, true);
+    assert.equal((await A.rpc("send", { name: "ghost", text: "hi" })).error.code, "NOT_FOUND");
+  });
+
+  test("send text normalization: CR LF and CR become LF, tab four spaces, other controls refused", () => {
+    assert.equal(internals.normalizeSendText("a\r\nb\rc\td"), "a\nb\nc    d");
+    assert.equal(internals.normalizeSendText("ok ünïcødé 🙂"), "ok ünïcødé 🙂");
+    for (const bad of ["\x1b", "\x00", "\x08", "\x0b", "\x7f", "\x9b", "\udc00x", "", " \n"]) assert.equal(internals.normalizeSendText(`a${bad}`.slice(bad === "" || bad === " \n" ? 1 : 0)), null, JSON.stringify(bad));
+    assert.equal(internals.normalizeSendText("x".repeat(internals.MAX_SEND_CHARS)).length, internals.MAX_SEND_CHARS);
+    assert.equal(internals.normalizeSendText("x".repeat(internals.MAX_SEND_CHARS + 1)), null);
+  });
+
+  test("press: only the allowed keys, at most 16 per request", async () => {
+    assert.equal((await A.rpc("press", { name: "r1", keys: ["Down", "Up", "y", "n", "1", "9", "Space", "BSpace"] })).ok, true);
+    for (const keys of [["Home"], ["C-d"], ["ls\r"], ["0"], ["Enter", "rm -rf"], [], Array(17).fill("Up"), "Enter"]) {
+      assert.equal((await A.rpc("press", { name: "r1", keys })).error.code, "BAD_REQUEST", JSON.stringify(keys));
+    }
+    assert.equal((await A.rpc("press", { name: "ghost", keys: ["Enter"] })).error.code, "NOT_FOUND");
+  });
+
+  test("live events: state transitions and the subscribed screen (only when it changes, at most 2/s), one screen per channel", async () => {
+    A.events = [];
+    const sub = await A.rpc("subscribe", { states: true, screen: "r1" });
+    assert.deepEqual(sub.result, { states: true, screen: "r1" });
+    await until(() => A.events.some((e) => e.ev === "screen"), 3000, "the first screen");
+    await sleep(1500);
+    assert.equal(A.events.filter((e) => e.ev === "screen").length, 1, "an idle screen that does not change is sent once");
+    await A.rpc("send", { name: "r1", text: "go" });
+    await until(() => A.events.some((e) => e.ev === "state" && e.name === "r1" && e.to === "working"), 5000, "state working");
+    await cx.waitForIdle("r1", { timeoutMs: 15_000 });
+    await until(() => A.events.some((e) => e.ev === "state" && e.name === "r1" && e.to === "idle"), 5000, "state idle");
+    const st = A.events.find((e) => e.ev === "state" && e.to === "working");
+    assert.equal(st.from, "idle");
+    assert.ok(st.session && !("transcriptPath" in st.session));
+    const screens = A.events.filter((e) => e.ev === "screen");
+    assert.ok(screens.length >= 2, "the screen changed while it worked");
+    for (let i = 1; i < screens.length; i++) assert.ok(screens[i].at - screens[i - 1].at >= 400, `throttled: ${screens[i].at - screens[i - 1].at} ms`);
+    assert.ok(screens.every((e) => e.name === "r1" && typeof e.text === "string"));
+    // A new subscribe replaces the old one: screens of s1 only.
+    assert.equal((await A.rpc("subscribe", { states: false, screen: "s1" })).ok, true);
+    await sleep(800);
+    A.events = [];
+    await A.rpc("send", { name: "r1", text: "go again" });
+    await sleep(1500);
+    assert.ok(A.events.every((e) => e.ev === "screen" && e.name === "s1"), JSON.stringify(A.events.map((e) => [e.ev, e.name])));
+    assert.equal((await A.rpc("subscribe", { states: true, screen: "ghost" })).error.code, "NOT_FOUND");
+    assert.equal((await A.rpc("subscribe", { states: true, screen: ["r1", "s1"] })).error.code, "BAD_REQUEST");
+    assert.equal((await A.rpc("unsubscribe", {})).ok, true);
+    await cx.waitForIdle("r1", { timeoutMs: 15_000 });
+    A.events = [];
+    await cx.send("s1", "change the screen");
+    await sleep(1500);
+    assert.deepEqual(A.events, [], "nothing after unsubscribe");
+  });
+
+  test("live events stop when the device disconnects", async () => {
+    const D = newDevice();
+    await D.connect();
+    await D.ready();
+    assert.equal((await D.rpc("subscribe", { states: true, screen: "s1" })).ok, true);
+    await until(() => (D.events ?? []).length > 0, 3000, "an event");
+    D.close();
+    await until(() => !relay.devices.has(D.id), 3000, "gone from the relay");
+    await sleep(300);
+    const before = relay.linkFramesOut.filter((f) => f.to === D.id).length;
+    await cx.send("s1", "more screen changes");
+    await cx.waitForIdle("s1", { timeoutMs: 8000 });
+    await sleep(1200);
+    assert.equal(relay.linkFramesOut.filter((f) => f.to === D.id).length, before, "no frame for a device that left");
+  });
+
+  test("a channel that goes away (peer down, reset, dead) stops its subscription's polling at once", async () => {
+    const dir = path.join(tmp, "chan-unit");
+    const kp = noise.generateKeyPair();
+    const dev = crypto.randomUUID();
+    internals.savePinnedDevices(dir, [{ deviceId: dev, publicKey: kp.publicKey }]);
+    let screens = 0;
+    const fakeCx = { list: () => [], get: () => ({ name: "s1" }), screen: async () => `t${++screens}` };
+    for (const drop of ["peerDown", "reset", "garbage"]) {
+      const out = [];
+      const ch = new internals.Channels(dir, identity.clientId, identity.keyPair, {
+        send: (_id, m) => out.push(m), log: () => {}, rpc: { cx: fakeCx, tickMs: 20 },
+      });
+      ch.peerUp(dev);
+      const hs = noise.createHandshake({ pattern: "KK", initiator: true, prologue: noise.prologue("kk", identity.clientId, dev), s: kp, rs: identity.keyPair.publicKey });
+      ch.receive(dev, hs.writeMessage(enc.encode(JSON.stringify({ v: 1 }))));
+      hs.readMessage(out.shift());
+      const t = noise.transportOf(hs);
+      ch.receive(dev, t.encrypt(enc.encode(JSON.stringify({ id: 1, op: "subscribe", args: { states: false, screen: "s1" } }))));
+      await until(() => screens > 3, 2000, "polling");
+      if (drop === "peerDown") ch.peerDown(dev);
+      else if (drop === "reset") ch.reset();
+      else ch.receive(dev, new Uint8Array(40)); // fails AEAD: the channel is dead
+      await sleep(60);
+      const at = screens;
+      await sleep(200);
+      assert.ok(screens - at <= 1, `${drop}: still polling (${screens - at} more)`);
+    }
+  });
+
+  test("kill, resume and rename go through the SDK; an action is never repeated by the link", async () => {
+    assert.equal((await A.rpc("kill", { name: "r1" })).ok, true);
+    await until(() => !cx.get("r1").live, 5000, "killed");
+    assert.ok(cx.get("r1").resumable, "kill keeps it saved (never forget)");
+    const res = await A.rpc("resume", { name: "r1" }, { timeoutMs: 20_000 });
+    assert.equal(res.ok, true, JSON.stringify(res.error));
+    assert.equal(res.result.live, true);
+    await cx.waitForIdle("r1", { timeoutMs: 10_000 });
+    assert.equal((await A.rpc("resume", { name: "r1" })).error.code, "BAD_REQUEST", "already running");
+    const ren = await A.rpc("rename", { name: "r1", to: "r2" });
+    assert.equal(ren.ok, true, JSON.stringify(ren.error));
+    assert.equal(ren.result.name, "r2");
+    assert.equal((await A.rpc("rename", { name: "r2", to: "s1" })).error.code, "BAD_REQUEST", "taken");
+    assert.equal((await A.rpc("rename", { name: "r2", to: "../x" })).error.code, "BAD_REQUEST");
+    // A repeated id is refused and does nothing: the kill is not run twice.
+    const id = A.nextId++;
+    assert.equal((await A.rpc("kill", { name: "r2" }, { id })).ok, true);
+    await until(() => !cx.get("r2").live, 5000, "killed");
+    await cx.resume("r2");
+    assert.equal((await A.rpc("kill", { name: "r2" }, { id })).error.code, "BAD_REQUEST");
+    assert.equal(cx.get("r2").live, true, "the repeated kill did nothing");
+    await cx.kill("r2");
+  });
+
+  test("audit: the link logs op, session and outcome, never the text of a send", () => {
+    const out = links.map((h) => h.out).join("\n");
+    assert.match(out, /link: rpc send r1: ok \(device /);
+    assert.match(out, /link: rpc send r1: BUSY \(device /);
+    assert.match(out, /link: rpc create r1: ok/);
+    assert.match(out, /link: rpc press: BAD_REQUEST/);
+    assert.match(out, /link: rpc kill r1: ok/);
+    assert.ok(!out.includes("SECRET-PROMPT"), "no send text in the log");
+    assert.ok(!out.includes("change the screen"));
   });
 
   test("a reply over 60,000 bytes arrives in chunks, each within the limit", async () => {
@@ -416,7 +635,7 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     await B.connect();
     await B.ready();
     const [ra, rb] = await Promise.all([A.rpc("list", {}), B.rpc("get", { name: "s2" })]);
-    assert.equal(ra.result.length, 2);
+    assert.equal(ra.result.length, cx.list().length);
     assert.equal(rb.result.name, "s2");
     assert.ok(relay.linkFramesOut.some((f) => f.to === B.id));
   });
@@ -592,10 +811,11 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     assert.equal((await A.rpc("list", {})).ok, true);
   });
 
-  test("more than 16 requests in flight on one channel: the excess gets BUSY, every request gets an answer", async () => {
+  test("more than 16 requests in flight on one channel: the excess gets RATE (not BUSY), every request gets an answer", async () => {
     const replies = await within(A.burst("screen", { name: "s1" }, 40), 15_000, "40 replies");
-    const busy = replies.filter((r) => r.ok === false && r.error.code === "BUSY");
-    assert.ok(busy.length >= 1, "some BUSY");
+    const rate = replies.filter((r) => r.ok === false && r.error.code === "RATE");
+    assert.ok(rate.length >= 1, "some RATE");
+    assert.ok(!replies.some((r) => r.ok === false && r.error.code === "BUSY"), "BUSY is only for a busy session");
     assert.ok(replies.filter((r) => r.ok).length >= 16);
     assert.equal(replies.length, 40);
     assert.equal((await A.rpc("list", {})).ok, true);
@@ -628,7 +848,7 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
 
   test("no token, key, screen or reply text in anything the link printed", () => {
     const all = outputs.join("\n");
-    for (const s of [ACCESS, REFRESH, ...relay.issued, b64u(identity.keyPair.secretKey), "ready args=", "zzzzzzzzzz"]) {
+    for (const s of [ACCESS, REFRESH, ...relay.issued, b64u(identity.keyPair.secretKey), "ready args=", "zzzzzzzzzz", "SECRET-PROMPT"]) {
       assert.ok(!all.includes(s), `output contains ${s.slice(0, 8)}…`);
     }
   });

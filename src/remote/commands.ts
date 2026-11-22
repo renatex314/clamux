@@ -34,6 +34,8 @@ export function pairingUrl(instanceId: string, publicKey: Uint8Array, psk: Uint8
   return `clamux://pair?v=1&i=${instanceId}&k=${b64u(publicKey)}&s=${b64u(psk)}&r=${encodeURIComponent(relayUrl)}`;
 }
 
+export const PAIR_SHOW_LINK_IN_AGENT_MESSAGE =
+  "`clamux remote pair --show-link` does not run inside Claude Code (the link holds a secret and would end up in the conversation); run it in a normal terminal";
 export const PAIR_IN_SESSION_MESSAGE =
   "`clamux remote pair` does not run inside a clamux session: the QR code (with its one-time secret) would end up " +
   "in the session's screen file, which `read_screen` can show to agents. Run it in a normal terminal.";
@@ -45,6 +47,8 @@ export const PAIR_IN_SESSION_MESSAGE =
  */
 export async function pair(print: Print, opts: { input?: NodeJS.ReadableStream; tty?: boolean; showLink?: boolean } = {}): Promise<number> {
   if (process.env.CLAMUX_NAME) throw new RemoteError("INVALID", PAIR_IN_SESSION_MESSAGE);
+  // Inside Claude Code (its Bash tool) the output goes to the model and the transcript: no secret link there.
+  if (opts.showLink && process.env.CLAUDECODE) throw new RemoteError("INVALID", PAIR_SHOW_LINK_IN_AGENT_MESSAGE);
   const input: NodeJS.ReadableStream = opts.input ?? process.stdin;
   // Anything typed before the question (a stray "y" + Enter while waiting) must not answer it: drop it.
   const discard = () => {};
@@ -134,14 +138,15 @@ export async function pair(print: Print, opts: { input?: NodeJS.ReadableStream; 
     print(reason === "refused" ? "Not paired." : reason === "timeout" ? "No phone paired in time; run `clamux remote pair` again." : `Not paired: ${reason}`);
     return 1;
   } finally {
-    sock?.destroy();
     input.removeListener("data", discard);
     input.pause(); // a flowing stdin would keep the process alive
     psk.fill(0);
     if (windowOpen) {
-      // Refused, timed out or failed: close the window so the scanned QR is worth nothing any more.
-      await relayCall(cfg.relayUrl, "/v1/instances/me/pairing-window", { method: "DELETE", token: await token() }).catch(() => {});
+      // Refused, timed out or failed: close the window so the scanned QR is worth nothing any more. The link
+      // connection (our reservation) stays open until this is done, so no other `pair` opens a window meanwhile.
+      await (async () => relayCall(cfg.relayUrl, "/v1/instances/me/pairing-window", { method: "DELETE", token: await token() }))().catch(() => {});
     }
+    sock?.destroy();
     if (temporary) await stopLink().catch(() => false);
   }
 }

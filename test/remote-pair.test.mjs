@@ -95,6 +95,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (route === "DELETE /v1/instances/me/pairing-window") {
     relay.windowDeletes++;
+    if (relay.deleteDelayMs) await new Promise((r) => setTimeout(r, relay.deleteDelayMs));
     if (relay.window) relay.window.closed = true;
     for (const [, d] of relay.devices) if (d.mode === "pair") d.ws.close(4411);
     res.writeHead(204);
@@ -602,6 +603,51 @@ describe("clamux remote pair / devices / instances / autostart", { timeout: 240_
     shown.term.write("y\r");
     assert.equal(await within(shown.exited, 15_000, "pair to exit"), 0, shown.out);
     assert.ok(pinnedIds().includes(phone.id));
+  });
+
+  test("the pairing stays reserved until the window's DELETE is done (in the link and in pair's own cleanup)", async () => {
+    // 1. The link's cleanup (pair killed): a new pair during the DELETE is refused before any window.
+    relay.deleteDelayMs = 2500;
+    try {
+      const deletes = relay.windowDeletes;
+      const first = pairInPty();
+      await first.waitFor(/Waiting for the phone/);
+      first.term.kill("SIGTERM");
+      await within(first.exited, 10_000, "the first pair to exit");
+      await until(() => relay.windowDeletes > deletes, 5000, "the DELETE to start");
+      const windows = relay.windowsOpened;
+      const early = pairInPty();
+      assert.equal(await within(early.exited, 15_000, "the early pair to exit"), 1);
+      assert.match(early.out, /another pairing is in progress/);
+      assert.equal(relay.windowsOpened, windows, "no window opened while the old one was being closed");
+      // 2. pair's own cleanup (refused): its link connection, the reservation, stays open until the DELETE ends.
+      await sleep(2700);
+      const second = pairInPty();
+      await second.waitFor(/Waiting for the phone/);
+      const phone = new Phone();
+      phone.pairWith(decodeQr(second.out));
+      await second.waitFor(/\[y\/N\]/);
+      const d2 = relay.windowDeletes;
+      second.term.write("n\r");
+      await until(() => relay.windowDeletes > d2, 5000, "pair's DELETE to start");
+      const w2 = relay.windowsOpened;
+      const third = pairInPty();
+      assert.equal(await within(third.exited, 15_000, "the third pair to exit"), 1);
+      assert.match(third.out, /another pairing is in progress/);
+      assert.equal(relay.windowsOpened, w2);
+      assert.equal(await within(second.exited, 15_000, "the second pair to exit"), 1);
+    } finally {
+      relay.deleteDelayMs = 0;
+    }
+  });
+
+  test("pair --show-link refuses to run inside Claude Code (CLAUDECODE set); plain pair is not refused for it", async () => {
+    const r = await cli(["pair", "--show-link"], { env: { ...ENV, CLAUDECODE: "1" } });
+    assert.equal(r.code, 1);
+    assert.match(r.err, /--show-link` does not run inside Claude Code/);
+    assert.ok(!/clamux:\/\/pair/.test(r.out + r.err));
+    const plain = await cli(["pair"], { env: { ...ENV, CLAUDECODE: "1" } });
+    assert.ok(!/inside Claude Code/.test(plain.err), "only --show-link is refused for it");
   });
 
   test("B4: a pairing already in progress is refused before any QR is drawn", async () => {

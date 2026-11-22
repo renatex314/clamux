@@ -6,14 +6,15 @@
  */
 import { createHandshake, prologue, transportOf, type HandshakeState, type KeyPair, type Transport } from "./noise/index.js";
 import { loadPinnedDevices, updatePinnedDevices } from "./devices.js";
-import { RpcConnection } from "./rpc.js";
+import type { Clamux } from "../client.js";
+import { RpcConnection, type RpcOptions } from "./rpc.js";
 
 type State =
   | { kind: "handshake"; hs: HandshakeState; relayUnknown: boolean }
   | { kind: "open"; transport: Transport; rpc: RpcConnection; queue: Promise<void>; pending: number }
   | { kind: "dead" };
 
-/** Requests a channel may have waiting; more get BUSY right away instead of piling up in memory. */
+/** Requests a channel may have waiting; more get RATE right away instead of piling up in memory. */
 export const MAX_PENDING = 16;
 
 export interface ChannelEvents {
@@ -21,6 +22,10 @@ export interface ChannelEvents {
   send: (deviceId: string, message: Uint8Array) => void;
   /** Metadata only (no content, no keys): for the link's log and status. */
   log: (event: string, deviceId: string) => void;
+  /** The audit line of one RPC (op, session name, outcome: never arguments such as a send's text). */
+  audit?: (line: string, deviceId: string) => void;
+  /** For tests: options for each channel's RPC (home, event tick). */
+  rpc?: Pick<RpcOptions, "home" | "tickMs"> & { cx?: Clamux };
 }
 
 const dec = new TextDecoder();
@@ -54,11 +59,11 @@ export class Channels {
       pinned = loadPinnedDevices(this.linkDir).get(deviceId);
     } catch {
       // devices.json corrupt or unsafe (permissions, symlink): no channel for anyone until it is fixed; fail closed.
-      this.channels.set(deviceId, { kind: "dead" });
+      this.set(deviceId, { kind: "dead" });
       return this.events.log("devices_file_invalid", deviceId);
     }
     if (!pinned) {
-      this.channels.set(deviceId, { kind: "dead" });
+      this.set(deviceId, { kind: "dead" });
       return this.events.log("not_paired_locally", deviceId);
     }
     const hs = createHandshake({
@@ -68,16 +73,24 @@ export class Channels {
       s: this.staticKey,
       rs: pinned.publicKey,
     });
-    this.channels.set(deviceId, { kind: "handshake", hs, relayUnknown: pinned.relayUnknown === true });
+    this.set(deviceId, { kind: "handshake", hs, relayUnknown: pinned.relayUnknown === true });
   }
 
   peerDown(deviceId: string): void {
-    this.channels.delete(deviceId);
+    this.set(deviceId, undefined);
   }
 
   /** Everything is gone (the link connection dropped): every device starts over. */
   reset(): void {
-    this.channels.clear();
+    for (const id of [...this.channels.keys()]) this.set(id, undefined);
+  }
+
+  /** Replaces a device's channel; an open one that goes away stops its live events (subscribe) at once. */
+  private set(deviceId: string, next: State | undefined): void {
+    const cur = this.channels.get(deviceId);
+    if (cur?.kind === "open" && cur !== next) cur.rpc.close();
+    if (next) this.channels.set(deviceId, next);
+    else this.channels.delete(deviceId);
   }
 
   /** A Noise message from `deviceId`. Any failure kills that channel only. */
@@ -89,7 +102,24 @@ export class Channels {
         const payload = JSON.parse(dec.decode(ch.hs.readMessage(message))) as { v?: unknown };
         if (payload.v !== 1) throw new Error("version");
         this.events.send(deviceId, ch.hs.writeMessage(enc.encode(JSON.stringify({ v: 1, caps: ["rpc1"] }))));
-        this.channels.set(deviceId, { kind: "open", transport: transportOf(ch.hs), rpc: new RpcConnection(), queue: Promise.resolve(), pending: 0 });
+        const transport = transportOf(ch.hs);
+        const open: State = { kind: "open", transport, rpc: null as unknown as RpcConnection, queue: Promise.resolve(), pending: 0 };
+        const { cx, ...rpcOpts } = this.events.rpc ?? {};
+        open.rpc = new RpcConnection(cx, {
+          ...rpcOpts,
+          // A live event goes out only while this exact channel is open; encrypt + send together keeps nonce order.
+          emit: (plaintext) => {
+            if (this.channels.get(deviceId) !== open) return;
+            try {
+              this.events.send(deviceId, transport.encrypt(plaintext));
+            } catch {
+              this.set(deviceId, { kind: "dead" });
+              this.events.log("channel_broken", deviceId);
+            }
+          },
+          log: (line) => this.events.audit?.(line, deviceId),
+        });
+        this.channels.set(deviceId, open);
         this.events.log("channel_open", deviceId);
         // A working KK proves the pairing: drop a "the relay does not recognize it" mark left by a push's 404.
         if (ch.relayUnknown) {
@@ -107,14 +137,14 @@ export class Channels {
     try {
       plaintext = ch.transport.decrypt(message);
     } catch {
-      this.channels.set(deviceId, { kind: "dead" });
+      this.set(deviceId, { kind: "dead" });
       return this.events.log("channel_broken", deviceId);
     }
     if (ch.pending >= MAX_PENDING) {
       try {
-        for (const r of ch.rpc.busy(plaintext)) this.events.send(deviceId, ch.transport.encrypt(r));
+        for (const r of ch.rpc.rate(plaintext)) this.events.send(deviceId, ch.transport.encrypt(r));
       } catch {
-        this.channels.set(deviceId, { kind: "dead" });
+        this.set(deviceId, { kind: "dead" });
       }
       return;
     }
@@ -126,7 +156,7 @@ export class Channels {
       try {
         for (const r of replies) this.events.send(deviceId, ch.transport.encrypt(r));
       } catch {
-        this.channels.set(deviceId, { kind: "dead" });
+        this.set(deviceId, { kind: "dead" });
         this.events.log("channel_broken", deviceId);
       }
     }).catch(() => {});
