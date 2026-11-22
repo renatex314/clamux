@@ -266,6 +266,22 @@ describe("Clamux SDK", () => {
     assert.equal(cx.get("broken"), undefined);
   });
 
+  test("a missing `claude` fails with HOST_FAILED even when the host notices the exit late (the old race, forced)", async () => {
+    const saved = { PATH: process.env.PATH, delay: process.env.CLAMUX_TEST_EXIT_DELAY_MS };
+    process.env.PATH = path.dirname(process.execPath);
+    process.env.CLAMUX_TEST_EXIT_DELAY_MS = "1500"; // the host would register the session before seeing the exit
+    try {
+      const err = await cx.create("broken2", { dir: tmp }).then(() => null, (e) => e);
+      assert.equal(err?.code, "HOST_FAILED");
+      assert.match(err.message, /'claude' was not found on PATH/);
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.delay === undefined) delete process.env.CLAMUX_TEST_EXIT_DELAY_MS;
+      else process.env.CLAMUX_TEST_EXIT_DELAY_MS = saved.delay;
+    }
+    assert.equal(cx.get("broken2"), undefined);
+  });
+
   // powershell.exe is started without a shell, so a .cmd stand-in would not be found on Windows.
   test("a session created with notify sends a desktop notification from its host when it finishes", {
     skip: process.platform === "win32" && "needs a stand-in powershell.exe",

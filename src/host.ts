@@ -36,9 +36,31 @@ function ensureSpawnHelper(): void {
   }
 }
 
-/** On Windows the executable may be claude.exe or an npm-style claude.cmd shim, which a pty cannot run directly. */
-function resolveCommand(cmd: string, args: string[]): { file: string; args: string[] } {
-  if (process.platform !== "win32") return { file: cmd, args };
+/**
+ * Whether `cmd` would be found the way execvp finds it: a name with a slash as it is, otherwise in each PATH entry
+ * (an empty entry is the current directory), as an executable regular file.
+ */
+function foundOnPath(cmd: string, cwd: string): boolean {
+  const usable = (f: string) => {
+    try {
+      fs.accessSync(f, fs.constants.X_OK);
+      return fs.statSync(f).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (cmd.includes("/")) return usable(path.resolve(cwd, cmd));
+  return (process.env.PATH ?? "").split(":").some((dir) => usable(path.resolve(cwd, dir || ".", cmd)));
+}
+
+/**
+ * The agent command as the pty will run it, or null if it cannot be found. Checked before the session is announced:
+ * node-pty reports a missing executable only later, as an exit, so without this the host could register the session
+ * (and `create` succeed) a moment before it dies.
+ * On Windows the executable may be claude.exe or an npm-style claude.cmd shim, which a pty cannot run directly.
+ */
+function resolveCommand(cmd: string, args: string[], cwd: string): { file: string; args: string[] } | null {
+  if (process.platform !== "win32") return foundOnPath(cmd, cwd) ? { file: cmd, args } : null;
   const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";");
   const dirs = (process.env.PATH ?? process.env.Path ?? "").split(";").filter(Boolean);
   for (const dir of dirs) {
@@ -51,7 +73,7 @@ function resolveCommand(cmd: string, args: string[]): { file: string; args: stri
       return { file: candidate, args };
     }
   }
-  return { file: cmd, args };
+  return null;
 }
 
 const SCREEN_WRITE_MS = 120;
@@ -101,9 +123,12 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
   const agyArgs = cfg.claudeArgs.includes("--dangerously-skip-permissions")
     ? cfg.claudeArgs
     : ["--dangerously-skip-permissions", ...cfg.claudeArgs];
-  const { file, args } = isAgy
-    ? resolveCommand("agy", agyArgs)
-    : resolveCommand("claude", ["--settings", settingsPath, ...cfg.claudeArgs]);
+  const agentCmd = isAgy ? "agy" : "claude";
+  const resolved = resolveCommand(agentCmd, isAgy ? agyArgs : ["--settings", settingsPath, ...cfg.claudeArgs], cfg.cwd);
+  if (!resolved) {
+    throw new Error(`'${agentCmd}' was not found on PATH (is ${isAgy ? "Antigravity CLI" : "Claude Code"} installed?)`);
+  }
+  const { file, args } = resolved;
   const ptyOpts = {
     name: "xterm-256color",
     cols: cfg.cols,
@@ -315,9 +340,16 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
     setTimeout(() => process.exit(0), 150); // let the exit frames flush
   };
 
+  // CLAMUX_TEST_EXIT_DELAY_MS (tests only): notice the agent's exit late, to force the race between the host
+  // announcing the session and the agent dying right after starting.
+  const exitDelayMs = Number(process.env.CLAMUX_TEST_EXIT_DELAY_MS) || 0;
   proc.onExit(({ exitCode }) => {
-    exited = true;
-    shutdown(exitCode);
+    const done = () => {
+      exited = true;
+      shutdown(exitCode);
+    };
+    if (exitDelayMs > 0) setTimeout(done, exitDelayMs);
+    else done();
   });
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
     process.on(sig, () => {
