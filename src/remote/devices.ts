@@ -17,11 +17,16 @@ export interface PinnedDevice {
   pairedAt?: string;
   /** Last push `seq` sent to this device (protocol v1 §6: never goes back). */
   pushSeq?: number;
+  /**
+   * The relay answered a push with 404: it does not know this pairing (protocol v1 §6.1). Pushes stop; the key stays
+   * (only `devices revoke` removes it: the computer is the authority); cleared by the next successful KK.
+   */
+  relayUnknown?: boolean;
 }
 
 interface DevicesFile {
   v: 1;
-  devices: { deviceId: string; publicKey: string; label?: string; pairedAt?: string; pushSeq?: number }[];
+  devices: { deviceId: string; publicKey: string; label?: string; pairedAt?: string; pushSeq?: number; relayUnknown?: boolean }[];
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -45,6 +50,7 @@ export function loadPinnedDevices(dir: string): Map<string, PinnedDevice> {
       ...(typeof d.label === "string" ? { label: d.label } : {}),
       ...(typeof d.pairedAt === "string" ? { pairedAt: d.pairedAt } : {}),
       ...(Number.isSafeInteger(d.pushSeq) && (d.pushSeq as number) > 0 ? { pushSeq: d.pushSeq as number } : {}),
+      ...(d.relayUnknown === true ? { relayUnknown: true } : {}),
     });
   }
   return out;
@@ -72,6 +78,7 @@ export function savePinnedDevices(dir: string, devices: Iterable<PinnedDevice>):
       ...(d.label ? { label: d.label } : {}),
       ...(d.pairedAt ? { pairedAt: d.pairedAt } : {}),
       ...(d.pushSeq ? { pushSeq: d.pushSeq } : {}),
+      ...(d.relayUnknown ? { relayUnknown: true } : {}),
     })),
   };
   writePrivate(devicesFile(dir), JSON.stringify(file));

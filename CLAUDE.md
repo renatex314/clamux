@@ -126,6 +126,11 @@ How the tests isolate themselves (copy this for new tests):
   also notices a state that began again between polls; Noise_K `push||instance||device`, 256-byte padded plaintext,
   `POST /v1/push {device,c,runId}`; seq = max(last+1, now ms) allocated and saved in devices.json under its lock
   before sending; no push to a device with an open KK channel. 202/204 have an empty body (`relayCall` accepts it).
+  One push per (session, kind) per 10 s; a delegation that ends in the same idle period is no "done". A push 404
+  never unpins: it marks the device `relayUnknown` (no more pushes; shown by `devices`), cleared by the next KK.
+- Subscription (`clamux remote subscribe [basic|pro] | --manage | --plan p`, protocol v1 §0.2, `commands.ts`):
+  Checkout/Portal addresses must be https on `stripe.com`/`*.stripe.com`, default port; polls the checkout status
+  every 1.5 s (429 Retry-After respected, 5xx backoff), refreshes the token when active.
 - Doorbell (`src/remote/wake.ts`, protocol v1 §3.2, ADR 0002 §3): `startWakeListener()` is a standalone module the
   link wires in (relay custom token -> Identity Toolkit ID token -> RTDB `text/event-stream`; polling fallback after
   5 min; closes when the lease signal aborts). Firebase settings: `remote.json` `firebase.{apiKey,rtdbUrl,...}` or

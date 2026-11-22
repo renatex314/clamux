@@ -48,6 +48,8 @@ export interface WakeTiming {
   noLeaseRetryMs: number;
   /** At most one new custom token per this interval after drops (a flapping network must not drain the ~20/h). */
   minDropMintIntervalMs: number;
+  /** After a 402 no_entitlement (token or polling): wait this long, like the link (protocol v1 §0.1). */
+  noEntitlementRetryMs: number;
   /** At most one "malformed event" log line per this interval. */
   malformedLogIntervalMs: number;
 }
@@ -67,6 +69,7 @@ export const WAKE_TIMING: WakeTiming = {
   stableAfterMs: 30_000,
   noLeaseRetryMs: 30_000,
   minDropMintIntervalMs: 3 * 60_000,
+  noEntitlementRetryMs: 15 * 60_000,
   malformedLogIntervalMs: 60_000,
 };
 
@@ -96,6 +99,7 @@ export function streamRedirect(status: number, location: string | null, current:
     return null;
   }
   if (target.protocol !== "https:") return null;
+  if (target.port !== "") return null; // the RTDB serves on 443 only
   if (!isRtdbHost(target.hostname)) return null;
   return new URL(`${current.pathname}${current.search}`, target.origin);
 }
@@ -450,8 +454,15 @@ class Listener implements WakeListener {
   }
 
   /** Delay after a failed request, honoring Retry-After and no_lease. */
+  private noEntitlementLogged = false;
+
   private delayAfter(e: unknown, fallback: number): number {
     if (this.noLease(e)) return Math.max(fallback, this.t.noLeaseRetryMs);
+    if (e instanceof HttpError && e.status === 402) {
+      if (!this.noEntitlementLogged) this.log("wake: the doorbell needs a subscription (`clamux remote subscribe`); waiting");
+      this.noEntitlementLogged = true;
+      return Math.max(fallback, this.t.noEntitlementRetryMs);
+    }
     if (e instanceof HttpError && e.retryAfterMs !== null) return Math.max(fallback, Math.min(e.retryAfterMs, 3_600_000));
     return fallback;
   }
@@ -559,7 +570,7 @@ class Listener implements WakeListener {
       } catch (e) {
         if (this.stopped || this.fatal(e)) break;
         wait = this.delayAfter(e, this.backoff(attempt++));
-        this.log(`wake: could not get a doorbell token (${describe(e)}); trying again in ${Math.ceil(wait / 1000)} s`);
+        if (!(e instanceof HttpError && e.status === 402)) this.log(`wake: could not get a doorbell token (${describe(e)}); trying again in ${Math.ceil(wait / 1000)} s`);
       }
       if (wait > 0) await this.sleep(wait);
     }
@@ -695,7 +706,7 @@ class Listener implements WakeListener {
         if (this.stopped || this.fatal(e)) break;
         failures++;
         wait = this.delayAfter(e, Math.min(this.t.pollMaxMs, this.t.pollIntervalMs * 2 ** Math.min(failures, 20)));
-        this.log(`wake: polling failed (${describe(e)}); next in ${Math.ceil(wait / 1000)} s`);
+        if (!(e instanceof HttpError && e.status === 402)) this.log(`wake: polling failed (${describe(e)}); next in ${Math.ceil(wait / 1000)} s`);
       }
       await this.sleep(wait);
     }

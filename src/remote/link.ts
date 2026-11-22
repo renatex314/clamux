@@ -85,14 +85,16 @@ export async function runLink(opts: RunOptions = {}): Promise<number> {
     print("link: the doorbell is not configured: keeping the relay connection open all the time");
   }
   // Test-only knob, read before the environment is scrubbed (like every CLAMUX_* setting).
-  const idleMs = Number(process.env.CLAMUX_TEST_LINK_IDLE_MS) || IDLE_CLOSE_MS;
+  // Only ever shorter: a stray value in the environment cannot keep idle connections open longer.
+  const idleMs = Math.min(IDLE_CLOSE_MS, Number(process.env.CLAMUX_TEST_LINK_IDLE_MS) || IDLE_CLOSE_MS);
+  const pushGroupMs = Number(process.env.CLAMUX_TEST_PUSH_GROUP_MS) || undefined; // capped by Pusher
   scrubEnv();
   const identity = loadIdentity(LINK_DIR);
   if (!identity) throw new RemoteError("NOT_LOGGED_IN", "not logged in; run `clamux remote login`");
   await getAccessToken(LINK_DIR, cfg.relayUrl); // fails early with a clear message if the session is over
 
   const runId = crypto.randomUUID();
-  const link = new Link(cfg, identity, runId, print, firebase, idleMs);
+  const link = new Link(cfg, identity, runId, print, firebase, idleMs, pushGroupMs);
   // One link per CLAMUX_HOME, and how `link status|stop` reach it (control.ts).
   const control = await startControl(LINK_DIR, {
     status: () => ({ ...link.state() }),
@@ -142,6 +144,7 @@ class Link {
     private readonly print: (line: string) => void,
     private readonly firebase: FirebaseConfig | null = null,
     private readonly idleMs = IDLE_CLOSE_MS,
+    private readonly pushGroupMs: number | undefined = undefined,
   ) {
     this.channels = new Channels(LINK_DIR, identity.clientId, identity.keyPair, {
       send: (deviceId, message) => this.sendFrame(deviceId, message),
@@ -229,6 +232,7 @@ class Link {
       runId: this.runId, getAccessToken: (force) => getAccessToken(LINK_DIR, this.cfg.relayUrl, force ? Number.POSITIVE_INFINITY : undefined),
       isConnected: (id) => this.channels.isOpen(id), onNoLease: () => void this.reacquire(),
       log: (l) => this.print(l), signal: this.leaseAbort.signal,
+      ...(this.pushGroupMs !== undefined ? { groupMs: this.pushGroupMs } : {}),
     }).run();
 
     // 2. The WebSocket, reconnecting with backoff until stopped or refused for good. With the doorbell it opens only

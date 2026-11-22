@@ -150,7 +150,9 @@ export async function devices(print: Print): Promise<void> {
     const l = local.get(id);
     const d = remote.get(id);
     const label = l?.label ? printable(l.label, 64) : "(no name)";
-    const status = l && d ? "paired" : l ? "pinned here only (not on the relay)" : "on the relay only (not trusted here)";
+    const status = l?.relayUnknown
+      ? "pinned here, but the relay does not recognize this pairing (no notifications; `devices revoke` to remove it)"
+      : l && d ? "paired" : l ? "pinned here only (not on the relay)" : "on the relay only (not trusted here)";
     const seen = d?.lastSeenAt ? `, last seen ${printable(d.lastSeenAt, 40)}` : "";
     print(`${id}  ${label}  ${status}${l ? `, key ${fingerprint(l.publicKey)}` : ""}${seen}`);
   }
@@ -216,4 +218,149 @@ export async function releaseInstance(id: string, print: Print): Promise<void> {
     }
   }
   print(`Released ${id}: its slot is free now (its link was disconnected).`);
+}
+
+// ---- subscription (protocol v1 §0.2) ----
+
+const PLANS = new Set(["basic", "pro"]);
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Billing pages come from the relay: only Stripe's own https hosts are opened or printed. */
+function stripeUrl(v: unknown, what: string): string {
+  let u: URL;
+  try {
+    u = new URL(String(v));
+  } catch {
+    throw new RemoteError("UNREACHABLE", `the relay sent an invalid ${what} address`);
+  }
+  const h = u.hostname.toLowerCase();
+  if (u.protocol !== "https:" || u.port !== "" || !(h === "stripe.com" || h.endsWith(".stripe.com"))) {
+    throw new RemoteError("UNREACHABLE", `the relay sent a ${what} address that is not Stripe's`);
+  }
+  return u.toString();
+}
+
+async function show(url: string, noBrowser: boolean, what: string, print: Print): Promise<void> {
+  if (noBrowser) {
+    print(`Open this address in a browser to ${what}:`);
+  } else {
+    const { openBrowser } = await import("./oauth.js");
+    openBrowser(url);
+    print(`Opening your browser to ${what}. If it does not open, visit:`);
+  }
+  print(`  ${url}`);
+}
+
+export interface SubscribeOptions {
+  plan?: string;
+  manage?: boolean;
+  /** `--plan <p>`: change the plan of a live subscription. */
+  change?: string;
+  noBrowser?: boolean;
+  /** For tests: the status poll interval. */
+  pollMs?: number;
+}
+
+/**
+ * `clamux remote subscribe [basic|pro] [--no-browser]`: Stripe Checkout, then "processing..." until the relay sees
+ * the subscription, then a token refresh (the new token carries the plan). `--manage`: the Customer Portal (card,
+ * invoices, cancellation). `--plan <p>`: change plan. Only the computer buys (ADR 0001): the app never does.
+ */
+export async function subscribe(o: SubscribeOptions, print: Print): Promise<number> {
+  const { cfg, token } = setup();
+  const call = async (path: string, init: { method: string; body?: unknown }) =>
+    (await relayCall(cfg.relayUrl, path, { ...init, token: await token() })).json as Record<string, unknown> | null;
+  const refresh = () => getAccessToken(LINK_DIR, cfg.relayUrl, Number.POSITIVE_INFINITY).catch(() => "");
+  const billingDown = "billing is unavailable right now (Stripe); try again in a few minutes";
+
+  if (o.manage) {
+    try {
+      const r = await call("/v1/billing/portal", { method: "POST" });
+      await show(stripeUrl(r?.url, "billing portal"), Boolean(o.noBrowser), "manage your subscription (card, invoices, cancellation)", print);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof RelayHttpError)) throw e;
+      if (e.errorCode === "no_customer") throw new RemoteError("INVALID", "no subscription yet: run `clamux remote subscribe`");
+      if (e.errorCode === "billing_unavailable") throw new RemoteError("UNREACHABLE", billingDown);
+      throw e;
+    }
+  }
+
+  if (o.change !== undefined) {
+    if (!PLANS.has(o.change)) throw new RemoteError("INVALID", "usage: clamux remote subscribe --plan basic|pro");
+    try {
+      const r = await call("/v1/billing/plan", { method: "POST", body: { plan: o.change } });
+      const plan = printable(String(r?.plan ?? o.change), 16);
+      if (r?.status === "upgraded") {
+        await refresh();
+        print(`Plan changed to ${plan} now (the difference was charged).`);
+      } else if (r?.status === "scheduled") {
+        print(`Plan changes to ${plan} on ${printable(String(r.effectiveAt ?? "the end of the period"), 40)}; nothing changes until then.`);
+      } else {
+        print(`You are already on ${plan}.`);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof RelayHttpError)) throw e;
+      const why: Record<string, string> = {
+        payment_failed: "the card was declined: the plan did not change. Update it with `clamux remote subscribe --manage`",
+        no_entitlement: "the subscription does not give access right now (suspended or past due): see `clamux remote subscribe --manage`",
+        no_subscription: "no live subscription: run `clamux remote subscribe`",
+        change_pending: "a plan change is already pending; wait for it or sort it out in `clamux remote subscribe --manage`",
+        billing_unavailable: billingDown,
+      };
+      throw new RemoteError("REJECTED", why[e.errorCode] ?? `the relay refused (${e.errorCode})`);
+    }
+  }
+
+  const plan = o.plan ?? "basic";
+  if (!PLANS.has(plan)) throw new RemoteError("INVALID", "usage: clamux remote subscribe [basic|pro] [--no-browser] | --manage | --plan basic|pro");
+  let session: { id: string; url: string; expiresAt: number };
+  try {
+    const r = await call("/v1/billing/checkout", { method: "POST", body: { plan } });
+    const id = String(r?.sessionId ?? "");
+    if (!/^cs_[A-Za-z0-9_]{1,200}$/.test(id)) throw new RemoteError("UNREACHABLE", "the relay sent an unexpected checkout");
+    const exp = Date.parse(String(r?.expiresAt ?? ""));
+    session = { id, url: stripeUrl(r?.url, "checkout"), expiresAt: Number.isNaN(exp) ? Date.now() + 24 * 3600_000 : exp };
+  } catch (e) {
+    if (!(e instanceof RelayHttpError)) throw e;
+    if (e.errorCode === "already_subscribed") {
+      throw new RemoteError("INVALID", "this account already has a subscription: manage it (card, cancellation) with `clamux remote subscribe --manage`, or change the plan with `--plan basic|pro`");
+    }
+    if (e.errorCode === "billing_unavailable") throw new RemoteError("UNREACHABLE", billingDown);
+    throw e;
+  }
+  await show(session.url, Boolean(o.noBrowser), `subscribe (plan ${plan})`, print);
+  print("Waiting for the payment... (Ctrl-c to stop waiting; paying later still works)");
+
+  // "processing...": the relay asks Stripe on every call (C5), so this does not wait for the webhook.
+  const every = o.pollMs ?? 1500;
+  let failures = 0;
+  while (Date.now() < session.expiresAt) {
+    let wait = every;
+    try {
+      const r = await call(`/v1/billing/checkout/${session.id}`, { method: "GET" });
+      failures = 0;
+      const ent = (r?.entitlement ?? null) as { plan?: unknown; until?: unknown } | null;
+      if (r?.status === "complete" && ent && typeof ent.plan === "string") {
+        await refresh(); // the new access token carries the plan
+        const until = typeof ent.until === "string" ? ` until ${printable(ent.until, 40)}` : "";
+        print(`Subscription active: ${printable(ent.plan, 16)}${until}. Remote access is on.`);
+        return 0;
+      }
+      if (r?.status === "expired") {
+        print("The checkout link expired before the payment; run `clamux remote subscribe` again.");
+        return 1;
+      }
+    } catch (e) {
+      if (e instanceof RelayHttpError && e.status === 429) wait = Math.max(every, (e.retryAfterSeconds ?? 5) * 1000);
+      else if ((e instanceof RelayHttpError && e.status >= 500) || (e instanceof RemoteError && e.code === "UNREACHABLE")) {
+        failures++;
+        wait = Math.min(30_000, every * 2 ** failures);
+      } else throw e;
+    }
+    await sleepMs(wait);
+  }
+  print("The checkout link expired; run `clamux remote subscribe` again.");
+  return 1;
 }

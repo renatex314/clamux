@@ -5,11 +5,11 @@
  * a fresh handshake. Rekey every 10,000 messages is done by the Noise Transport itself.
  */
 import { createHandshake, prologue, transportOf, type HandshakeState, type KeyPair, type Transport } from "./noise/index.js";
-import { loadPinnedDevices } from "./devices.js";
+import { loadPinnedDevices, updatePinnedDevices } from "./devices.js";
 import { RpcConnection } from "./rpc.js";
 
 type State =
-  | { kind: "handshake"; hs: HandshakeState }
+  | { kind: "handshake"; hs: HandshakeState; relayUnknown: boolean }
   | { kind: "open"; transport: Transport; rpc: RpcConnection; queue: Promise<void>; pending: number }
   | { kind: "dead" };
 
@@ -68,7 +68,7 @@ export class Channels {
       s: this.staticKey,
       rs: pinned.publicKey,
     });
-    this.channels.set(deviceId, { kind: "handshake", hs });
+    this.channels.set(deviceId, { kind: "handshake", hs, relayUnknown: pinned.relayUnknown === true });
   }
 
   peerDown(deviceId: string): void {
@@ -91,6 +91,8 @@ export class Channels {
         this.events.send(deviceId, ch.hs.writeMessage(enc.encode(JSON.stringify({ v: 1, caps: ["rpc1"] }))));
         this.channels.set(deviceId, { kind: "open", transport: transportOf(ch.hs), rpc: new RpcConnection(), queue: Promise.resolve(), pending: 0 });
         this.events.log("channel_open", deviceId);
+        // A working KK proves the pairing: drop a "the relay does not recognize it" mark left by a push's 404.
+        if (ch.relayUnknown) void updatePinnedDevices(this.linkDir, (d) => { const x = d.get(deviceId); if (x) delete x.relayUnknown; }).catch(() => {});
       } catch {
         // Wrong static key (not the pinned one), wrong prologue, bad payload: no channel, nothing sent back.
         this.channels.set(deviceId, { kind: "dead" });

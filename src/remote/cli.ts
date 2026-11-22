@@ -30,7 +30,12 @@ export const REMOTE_HELP = `clamux remote - use this computer's clamux from the 
   clamux remote instances              your computers and which are online
   clamux remote instances release <id> free another computer's online slot
   clamux remote enable [--autostart]   start the link in the background (--autostart: also at every login)
-  clamux remote disable                stop the link and remove the autostart`;
+  clamux remote disable                stop the link and remove the autostart
+  clamux remote subscribe [basic|pro] [--no-browser]
+                                       subscribe (Stripe Checkout in the browser); remote access needs it
+  clamux remote subscribe --manage     card, invoices and cancellation (Stripe Customer Portal)
+  clamux remote subscribe --plan basic|pro
+                                       change the plan of your subscription`;
 
 const print = (line: string) => console.log(line);
 
@@ -182,6 +187,20 @@ export async function runRemote(argv: string[]): Promise<void> {
         if (rest[0] === "release" && rest[1]) return await c.releaseInstance(rest[1], print);
         throw new RemoteError("INVALID", "usage: clamux remote instances [release <id>]");
       }
+      case "subscribe": {
+        const { values, positionals } = parseArgs({
+          args: rest, allowPositionals: true,
+          options: { manage: { type: "boolean" }, plan: { type: "string" }, "no-browser": { type: "boolean" } },
+        });
+        const { subscribe } = await import("./commands.js");
+        const code = await subscribe({
+          ...(positionals[0] !== undefined ? { plan: positionals[0] } : {}), manage: Boolean(values.manage),
+          ...(values.plan !== undefined ? { change: values.plan } : {}), noBrowser: Boolean(values["no-browser"]),
+          ...(process.env.CLAMUX_TEST_SUBSCRIBE_POLL_MS ? { pollMs: Math.max(50, Number(process.env.CLAMUX_TEST_SUBSCRIBE_POLL_MS)) } : {}),
+        }, print);
+        if (code !== 0) process.exit(code);
+        return;
+      }
       case "enable":
         return await enable(rest);
       case "disable":
@@ -212,7 +231,7 @@ export async function runRemote(argv: string[]): Promise<void> {
         return;
       }
       default:
-        throw new RemoteError("INVALID", `unknown remote command '${sub}' (login, logout, link, pair, devices, instances, enable, disable)`);
+        throw new RemoteError("INVALID", `unknown remote command '${sub}' (login, logout, link, pair, devices, instances, enable, disable, subscribe)`);
     }
   } catch (e) {
     if (e instanceof RemoteError) {

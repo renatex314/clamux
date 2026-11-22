@@ -15,6 +15,9 @@ import { RemoteError } from "./errors.js";
 import { prologue, sealOneWay, type KeyPair } from "./noise/index.js";
 import { RelayHttpError, relayCall } from "./relay.js";
 
+/** At most one push per (session, kind) per this interval. */
+export const PUSH_GROUP_MS = 10_000;
+
 /** Plaintext is padded with spaces to exactly this (protocol v1 §6). */
 export const PUSH_PLAINTEXT = 256;
 
@@ -56,6 +59,8 @@ export interface PusherOptions {
   signal: AbortSignal;
   /** For tests: the session source (default: this tree's SDK). */
   clamux?: Clamux;
+  /** Grouping interval (default PUSH_GROUP_MS; tests shorten it). */
+  groupMs?: number;
   pollMs?: number;
 }
 
@@ -72,6 +77,7 @@ export class Pusher {
   /** One chain per device keeps its pushes in seq order. */
   private readonly queues = new Map<string, Promise<void>>();
   private noEntitlementLogged = false;
+  private readonly lastNotified = new Map<string, number>();
 
   constructor(private readonly o: PusherOptions) {}
 
@@ -84,6 +90,8 @@ export class Pusher {
     const cx = this.o.clamux ?? new Clamux();
     const pollMs = this.o.pollMs ?? 500;
     let prev = new Map<string, { state: SessionState; since: number }>();
+    /** Start of each session's last idle period: an idle that resumes it (same start) is no new turn. */
+    const idleSince = new Map<string, number>();
     let first = true;
     while (!this.o.signal.aborted) {
       try {
@@ -100,8 +108,13 @@ export class Pusher {
             if (cur.state === "idle") kind = "done";
             else if (cur.state === "waiting") kind = "waiting";
           }
+          // A session shown as "working" only because it waited on another one (a delegation, which moves the age)
+          // and is back to the same idle period it was in before did not finish a turn: no "done".
+          // (250 ms: the same tolerance as "began again" above, so a quick real turn is never mistaken for it.)
+          if (kind === "done" && Math.abs(cur.since - (idleSince.get(s.name) ?? -Infinity)) <= 250) kind = null;
           if (kind) this.notify(kind, s.name, s.group ?? null);
         }
+        for (const [name, cur] of next) if (cur.state === "idle") idleSince.set(name, cur.since);
         prev = next;
         first = false;
       } catch {
@@ -113,8 +126,13 @@ export class Pusher {
 
   /** Queues one push per paired, not connected device. */
   notify(kind: PushKind, session: string, group: string | null): void {
+    // Group: one push per (session, kind) per PUSH_GROUP_MS; a session flapping between states is one notification.
+    const key = `${kind}\0${session}`;
+    const last = this.lastNotified.get(key) ?? 0;
+    if (Date.now() - last < Math.min(PUSH_GROUP_MS, this.o.groupMs ?? PUSH_GROUP_MS)) return;
+    this.lastNotified.set(key, Date.now());
     void Promise.resolve()
-      .then(() => [...loadPinnedDevices(this.o.linkDir).keys()])
+      .then(() => [...loadPinnedDevices(this.o.linkDir).values()].filter((d) => !d.relayUnknown).map((d) => d.deviceId))
       .then((ids) => {
         for (const id of ids) {
           if (this.o.isConnected(id)) continue;
@@ -173,9 +191,13 @@ export class Pusher {
             this.noEntitlementLogged = true;
             return;
           case "not_found":
-            // Not paired with this instance on the relay any more (protocol v1 §6.1): unpin here too.
-            await updatePinnedDevices(this.o.linkDir, (devices) => devices.delete(deviceId)).catch(() => {});
-            return this.o.log(`link: device ${deviceId} is no longer paired on the relay; removed here`);
+            // The relay does not know this pairing (protocol v1 §6.1): mark it and stop pushing; never unpin here
+            // (only `devices revoke` does: the computer is the authority). The next successful KK clears the mark.
+            await updatePinnedDevices(this.o.linkDir, (devices) => {
+              const d = devices.get(deviceId);
+              if (d) d.relayUnknown = true;
+            }).catch(() => {});
+            return this.o.log(`link: the relay does not recognize the pairing with device ${deviceId}; pushes to it stopped`);
           case "push_unavailable":
             await sleep(2000 * 2 ** attempt, this.o.signal);
             continue;

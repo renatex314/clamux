@@ -218,6 +218,7 @@ const FIREBASE = {
 const ENV = {
   PATH: process.env.PATH, HOME: tmp, USERPROFILE: tmp, TMPDIR: process.env.TMPDIR ?? "/tmp", LANG: "en_US.UTF-8",
   CLAMUX_RELAY_URL: base, CLAMUX_GOOGLE_CLIENT_ID: "test-client",
+  CLAMUX_TEST_PUSH_GROUP_MS: "1", // the tests run many turns of one session in a row
 };
 const outputs = [];
 const links = [];
@@ -301,7 +302,7 @@ describe("link: doorbell, pushes, entitlement", { timeout: 240_000 }, () => {
     assert.ok(R(307, "https://A.FIREBASEIO.COM/", cur));
     assert.ok(R(307, "https://db-1.europe-west1.firebasedatabase.app/", cur));
     // 4. origin only: our own path and query; anything in the Location's path, query or userinfo is dropped
-    assert.equal(R(307, "https://u:p@b.firebaseio.com:8443/other?auth=EVIL#f", cur).toString(), "https://b.firebaseio.com:8443/wake/x.json?ns=n&auth=SECRET");
+    assert.equal(R(307, "https://u:p@b.firebaseio.com/other?auth=EVIL#f", cur).toString(), "https://b.firebaseio.com/wake/x.json?ns=n&auth=SECRET");
     // 8. a missing or unparseable Location
     assert.equal(R(307, null, cur), null);
     assert.equal(R(307, "https://[bad", cur), null);
@@ -463,6 +464,77 @@ describe("link: doorbell, pushes, entitlement", { timeout: 240_000 }, () => {
     assert.equal(internals.pushKind(undefined, "waiting"), null);
   });
 
+  test("one push per (session, kind) per 10 s; a delegation that ends in the same idle period is no 'done'", async () => {
+    // Grouping (default 10 s) and marked devices: each notify asks isConnected() once per device it would push to.
+    const dir = path.join(tmp, "group-test");
+    const keyOf = () => noise.generateKeyPair().publicKey;
+    const ok = crypto.randomUUID();
+    const marked = crypto.randomUUID();
+    internals.savePinnedDevices(dir, [{ deviceId: ok, publicKey: keyOf() }, { deviceId: marked, publicKey: keyOf(), relayUnknown: true }]);
+    const asked = [];
+    const ac = new AbortController();
+    const p = new internals.Pusher({ clamux: { list: () => [] }, signal: ac.signal, log: () => {}, linkDir: dir, isConnected: (id) => (asked.push(id), true) });
+    p.notify("done", "q", null);
+    p.notify("done", "q", null); // grouped with the first
+    p.notify("waiting", "q", null);
+    p.notify("done", "r", null);
+    await sleep(100);
+    ac.abort();
+    assert.deepEqual(asked, [ok, ok, ok], "3 notifications (q/done once), and never the device the relay does not recognize");
+    // Delegation: idle(since X) -> shown working while it waits on another session -> idle(since X): no done.
+    // Rows computed at each poll, like the SDK does: ageS = now - since of the state shown.
+    const idleStart = Date.now() - 30_000;
+    let shown = { state: "idle", since: idleStart };
+    const seen = [];
+    const ac2 = new AbortController();
+    const q = new internals.Pusher({
+      clamux: { list: () => [{ name: "d", state: shown.state, ageS: (Date.now() - shown.since) / 1000, group: null }] },
+      pollMs: 30, signal: ac2.signal, log: () => {},
+    });
+    q.notify = (kind) => seen.push(kind);
+    const run = q.run();
+    await sleep(100);
+    shown = { state: "working", since: Date.now() }; // shown working while it waits on another session
+    await sleep(100);
+    shown = { state: "idle", since: idleStart }; // back to the same idle period: no turn happened
+    await sleep(100);
+    // A real quick turn (idle again with a new start, under a second later) still is one.
+    shown = { state: "idle", since: Date.now() };
+    await sleep(100);
+    ac2.abort();
+    await run;
+    assert.deepEqual(seen, ["done"]);
+  });
+
+  test("the redirect target must use the default port; a 402 on the doorbell token logs once and waits", async () => {
+    const cur = new URL("http://127.0.0.1:1/wake/x.json?auth=S");
+    assert.equal(internals.streamRedirect(307, "https://a.firebaseio.com:8443/", cur), null);
+    assert.ok(internals.streamRedirect(307, "https://a.firebaseio.com:443/", cur)); // 443 is the default: normalized away
+    const other = http.createServer((req, res) => {
+      calls.push(Date.now());
+      res.writeHead(402, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "no_entitlement" }));
+    });
+    const calls = [];
+    await new Promise((r) => other.listen(0, "127.0.0.1", r));
+    const ac = new AbortController();
+    const logs = [];
+    const w = internals.startWakeListener({
+      relayUrl: `http://127.0.0.1:${other.address().port}`, instanceId: identity.clientId, runId: crypto.randomUUID(),
+      firebase: internals.loadFirebaseConfig({ ...FIREBASE }, "/nonexistent"), getAccessToken: async () => ACCESS,
+      lease: ac.signal, onRing: () => {}, onLog: (l) => logs.push(l),
+      timing: { noEntitlementRetryMs: 400, backoffBaseMs: 10, backoffMaxMs: 20 },
+    });
+    await until(() => calls.length >= 3, 5000, "three token tries");
+    ac.abort();
+    await w.done;
+    other.close();
+    assert.equal(logs.filter((l) => /needs a subscription/.test(l)).length, 1);
+    assert.ok(!logs.some((l) => /could not get a doorbell token/.test(l)), "no per-try noise for a 402");
+    for (let i = 1; i < calls.length; i++) assert.ok(calls[i] - calls[i - 1] >= 350, `waited ${calls[i] - calls[i - 1]} ms`);
+    assert.equal(internals.WAKE_TIMING.noEntitlementRetryMs, 15 * 60_000);
+  });
+
   test("seq only grows: across pushes, persisted per device, and after a re-pairing that forgets it", async () => {
     const p = phones[0];
     const link = await startLink({ ...ENV });
@@ -488,7 +560,7 @@ describe("link: doorbell, pushes, entitlement", { timeout: 240_000 }, () => {
     assert.equal(await link.stop(), 0);
   });
 
-  test("push answers: no_fcm_token is not retried, 429 pauses that phone for Retry-After, 503 is retried, 404 unpins", async () => {
+  test("push answers: no_fcm_token is not retried, 429 pauses that phone for Retry-After, 503 is retried, 404 marks (never unpins)", async () => {
     const [a, b] = phones;
     const link = await startLink({ ...ENV });
     await link.waitFor(/link: online/);
@@ -510,8 +582,17 @@ describe("link: doorbell, pushes, entitlement", { timeout: 240_000 }, () => {
     await turn({ [b.id]: ["503:push_unavailable"] }, { [b.id]: 2 });
     assert.equal(count(b.id), 2, "503: retried once, then accepted");
     await turn({ [b.id]: ["404:not_found"] }, { [b.id]: 1 });
-    await until(() => !JSON.parse(fs.readFileSync(path.join(linkDir, "devices.json"), "utf8")).devices.some((d) => d.deviceId === b.id), 5000, "b unpinned");
-    assert.match(link.out, /no longer paired on the relay; removed here/);
+    const rec = () => JSON.parse(fs.readFileSync(path.join(linkDir, "devices.json"), "utf8")).devices.find((d) => d.deviceId === b.id);
+    await until(() => rec()?.relayUnknown === true, 5000, "b marked");
+    assert.ok(rec().publicKey, "the key stays: only `devices revoke` removes it");
+    assert.match(link.out, /the relay does not recognize the pairing with device .*; pushes to it stopped/);
+    // No more pushes to b while marked; `devices` shows it.
+    await turn({}, { [a.id]: 0 });
+    assert.equal(count(b.id), 0);
+    // A successful KK clears the mark (and pushes resume).
+    await connect(b);
+    await until(() => rec()?.relayUnknown === undefined, 5000, "the mark cleared by KK");
+    b.ws.close();
     assert.equal(await link.stop(), 0);
   });
 
