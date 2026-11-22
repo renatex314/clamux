@@ -331,6 +331,27 @@ describe("listener", () => {
     assertNoSecrets(h.logs.join("\n"));
   });
 
+  test("a live stream framed with CRLF (and CR alone), split mid-terminator across chunks, still rings and survives a bad event", async () => {
+    const h = start();
+    await until(() => h.l.status().streaming, 3000, "stream");
+    const ev = (n) => `event: put\r\ndata: ${JSON.stringify(putAll(n))}\r\n\r\n`;
+    // One event cut in the middle of "\r\n" and again between the blank line's CR and LF.
+    const first = ev(5);
+    pushRaw(first.slice(0, first.indexOf("\r\n") + 1));
+    await sleep(30);
+    pushRaw(first.slice(first.indexOf("\r\n") + 1, first.length - 1));
+    await sleep(30);
+    pushRaw(first.slice(first.length - 1));
+    await until(() => h.rings.length === 1 || h.logs.some((l) => /doorbell at 5/.test(l)), 3000, "the first value");
+    // A broken event in CRLF framing, then a good one with bare CRs.
+    pushRaw("event: put\r\ndata: {oops\r\n\r\n");
+    pushRaw(`event: put\rdata: ${JSON.stringify(putAll(6))}\r\r`);
+    await until(() => h.rings.includes(6), 3000, "ring 6");
+    assert.equal(fake.streamOpens.length, 1, "the stream stayed open");
+    assert.ok(h.logs.some((l) => /malformed put/.test(l)));
+    assertNoSecrets(h.logs.join("\n"));
+  });
+
   test("a throwing onRing does not stop the doorbell", async () => {
     const h = start({ onRing: () => { throw new Error("boom"); } });
     await until(() => h.l.status().streaming, 3000, "stream");

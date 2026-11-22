@@ -409,6 +409,133 @@ describe("review fixes (security review of m0-noise-ts)", () => {
   });
 });
 
+describe("frozen classes and the ephemeral option (m1-noise-followup)", () => {
+  const ids = ["0b5c1e0a-7f3e-4d2a-9c61-3a8f5e2d1b47", "6d2f8a14-3c9b-4e75-8a0d-f1e2c3b4a596"];
+  const kk = (initiator, s, rs) => ({ pattern: "KK", initiator, prologue: pub.prologue("kk", ...ids), s, rs });
+
+  test("the prototypes and constructors of every Noise class are frozen, in both builds", () => {
+    for (const lib of [pub, noise]) {
+      const d = lib.generateKeyPair();
+      const i = lib.generateKeyPair();
+      const dev = lib.createHandshake(kk(true, d, i.publicKey));
+      const ins = lib.createHandshake({ ...kk(false, i, d.publicKey), prologue: lib.prologue("kk", ...ids) });
+      ins.readMessage(dev.writeMessage());
+      dev.readMessage(ins.writeMessage());
+      const tr = lib.transportOf(dev);
+      let err;
+      try {
+        lib.keyPairFromSecret(new Uint8Array(31));
+      } catch (e) {
+        err = e;
+      }
+      const targets = {
+        HandshakeState: dev, SymmetricState: dev.ss, CipherState: dev.ss.cs, Transport: tr, NoiseError: err,
+      };
+      for (const [name, obj] of Object.entries(targets)) {
+        const proto = Object.getPrototypeOf(obj);
+        assert.ok(Object.isFrozen(proto), `${name}.prototype`);
+        assert.ok(Object.isFrozen(proto.constructor), `${name} itself`);
+        assert.throws(() => { proto.__patched = 1; }, TypeError, name);
+        assert.throws(() => Object.defineProperty(proto, "toString", { value: () => "x" }), TypeError, name);
+      }
+      // The attack the freeze is for: swapping the ephemeral generator for a fixed key.
+      const hsProto = Object.getPrototypeOf(dev);
+      assert.throws(() => { hsProto.generateEphemeral = () => lib.keyPairFromSecret(new Uint8Array(32).fill(7)); }, TypeError);
+      const m1 = lib.createHandshake(kk(true, d, i.publicKey)).writeMessage();
+      const m2 = lib.createHandshake(kk(true, d, i.publicKey)).writeMessage();
+      assert.notEqual(hex(m1), hex(m2), "still random ephemerals");
+    }
+  });
+
+  test("freezing does not stop the test build from subclassing (fixed ephemerals still work there)", () => {
+    const d = noise.generateKeyPair();
+    const i = noise.generateKeyPair();
+    const hs = testing.createHandshakeWithEphemeral({ ...kk(true, d, i.publicKey), prologue: noise.prologue("kk", ...ids) }, new Uint8Array(32).fill(4));
+    assert.equal(hex(hs.writeMessage().slice(0, 32)), hex(noise.keyPairFromSecret(new Uint8Array(32).fill(4)).publicKey));
+  });
+
+  test("an option that tries to fix the ephemeral key is an error that says so; any other unknown option too", () => {
+    const d = pub.generateKeyPair();
+    const i = pub.generateKeyPair();
+    const fixed = pub.keyPairFromSecret(new Uint8Array(32).fill(5));
+    for (const key of ["e", "ephemeral", "ephemerals", "ephemeralKey", "ephemeralSecret", "Ephemeral"]) {
+      for (const make of [
+        (o) => pub.createHandshake(o),
+        (o) => pub.sealOneWay({ s: o.s, rs: o.rs, prologue: o.prologue, [key]: fixed }, new Uint8Array(1)),
+      ]) {
+        let err;
+        try {
+          make({ ...kk(true, d, i.publicKey), [key]: fixed });
+        } catch (e) {
+          err = e;
+        }
+        assert.equal(err?.code, "INVALID", key);
+        assert.match(err.message, /offers no way to fix the ephemeral key/, key);
+      }
+    }
+    let err;
+    try {
+      pub.createHandshake({ ...kk(true, d, i.publicKey), debug: true });
+    } catch (e) {
+      err = e;
+    }
+    assert.equal(err?.code, "INVALID");
+    assert.equal(err.message, "unknown handshake option");
+    // The documented options still work.
+    assert.ok(pub.createHandshake(kk(true, d, i.publicKey)));
+  });
+});
+
+describe("interop: the published build (dist) against the test build (dist-test, fixed ephemerals)", () => {
+  const ids = ["0b5c1e0a-7f3e-4d2a-9c61-3a8f5e2d1b47", "6d2f8a14-3c9b-4e75-8a0d-f1e2c3b4a596"];
+  const dev = pub.keyPairFromSecret(new Uint8Array(32).fill(11));
+  const ins = pub.keyPairFromSecret(new Uint8Array(32).fill(12));
+  const psk = new Uint8Array(32).fill(13);
+  // Which side comes from which build; the test build's side uses a fixed ephemeral.
+  const fixedE = (n) => new Uint8Array(32).fill(n);
+  const side = (build, pattern, initiator) => {
+    const opts = pattern === "IKpsk2"
+      ? { pattern, initiator, prologue: pub.prologue("pair", ...ids), s: initiator ? dev : ins, ...(initiator ? { rs: ins.publicKey } : {}), psk }
+      : { pattern, initiator, prologue: pub.prologue("kk", ...ids), s: initiator ? dev : ins, rs: initiator ? ins.publicKey : dev.publicKey };
+    return build === "pub" ? pub.createHandshake(opts) : testing.createHandshakeWithEphemeral(opts, fixedE(initiator ? 21 : 22));
+  };
+  const lib = (build) => (build === "pub" ? pub : noise);
+
+  for (const pattern of ["KK", "IKpsk2"]) {
+    for (const [a, b] of [["pub", "test"], ["test", "pub"]]) {
+      test(`${pattern}: initiator from ${a}, responder from ${b}: payloads and transport both ways, across the rekey`, () => {
+        const init = side(a, pattern, true);
+        const resp = side(b, pattern, false);
+        assert.equal(new TextDecoder().decode(resp.readMessage(init.writeMessage(utf8("hello")))), "hello");
+        assert.equal(new TextDecoder().decode(init.readMessage(resp.writeMessage(utf8("world")))), "world");
+        assert.equal(hex(init.handshakeHash ?? new Uint8Array()), hex(resp.handshakeHash ?? new Uint8Array()));
+        const ti = lib(a).transportOf(init);
+        const tr = lib(b).transportOf(resp);
+        // 10,002 messages each way: past the rekey after the 10,000th (REKEY_EVERY).
+        for (let n = 0; n < Number(pub.REKEY_EVERY) + 2; n++) {
+          const up = utf8(`up-${n}`);
+          assert.equal(hex(tr.decrypt(ti.encrypt(up))), hex(up));
+          const down = utf8(`down-${n}`);
+          assert.equal(hex(ti.decrypt(tr.encrypt(down))), hex(down));
+        }
+      });
+    }
+  }
+
+  test("K (push): sealed by one build, opened by the other, both ways; a wrong key fails", () => {
+    const opts = (use) => ({ prologue: pub.prologue("push", ...ids), s: use === "send" ? ins : dev, rs: use === "send" ? dev.publicKey : ins.publicKey });
+    for (const [seal, open] of [[pub, noise], [noise, pub]]) {
+      const m = seal.sealOneWay(opts("send"), utf8("push-payload"));
+      assert.equal(new TextDecoder().decode(open.openOneWay(opts("recv"), m)), "push-payload");
+      const wrong = { ...opts("recv"), rs: pub.generateKeyPair().publicKey };
+      assert.equal(noiseCode(() => open.openOneWay(wrong, m)), "DECRYPT_FAILED");
+    }
+    // A fixed-ephemeral sender (test build) is opened by the published receiver.
+    const fixedSender = testing.createHandshakeWithEphemeral({ pattern: "K", initiator: true, ...opts("send") }, fixedE(23));
+    assert.equal(new TextDecoder().decode(pub.openOneWay(opts("recv"), fixedSender.writeMessage(utf8("fixed")))), "fixed");
+  });
+});
+
 describe("destroy()", () => {
   test("zeroes the psk, the ephemeral and the symmetric state, and breaks the handshake (idempotent)", () => {
     const s = noise.generateKeyPair();

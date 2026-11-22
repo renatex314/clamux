@@ -539,6 +539,35 @@ describe("clamux remote link", { timeout: 120_000 }, () => {
     assert.equal((await create(c3, "z1")).ok, true);
   });
 
+  test("test knobs: only a finite number above zero counts; anything else is the default", () => {
+    for (const bad of [undefined, "", " ", "abc", "-5", "0", "Infinity", "-Infinity", "NaN", "1e999"]) {
+      assert.equal(internals.positiveFinite(bad), undefined, JSON.stringify(bad));
+    }
+    assert.equal(internals.positiveFinite("250"), 250);
+    assert.equal(internals.positiveFinite("0.5"), 0.5);
+  });
+
+  test("a failure to clear the relayUnknown mark after a KK is logged (pushes stay off until the next KK)", async () => {
+    const dir = path.join(tmp, "chan-mark");
+    const dev = { id: crypto.randomUUID(), kp: noise.generateKeyPair() };
+    internals.savePinnedDevices(dir, [{ deviceId: dev.id, publicKey: dev.kp.publicKey, relayUnknown: true }]);
+    const logs = [];
+    const out = [];
+    const ch = new internals.Channels(dir, identity.clientId, identity.keyPair, {
+      send: (_id, m) => out.push(m), log: (event) => logs.push(event), rpc: { cx: { list: () => [], get: () => undefined } },
+    });
+    ch.peerUp(dev.id); // reads the pin: marked
+    // The devices file becomes unwritable for the update (a directory where the file was).
+    const file = path.join(dir, "devices.json");
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    const hs = noise.createHandshake({ pattern: "KK", initiator: true, prologue: noise.prologue("kk", identity.clientId, dev.id), s: dev.kp, rs: identity.keyPair.publicKey });
+    ch.receive(dev.id, hs.writeMessage(enc.encode(JSON.stringify({ v: 1 }))));
+    await until(() => logs.includes("relay_unknown_mark_not_cleared"), 3000, "the failure to be logged");
+    assert.ok(logs.includes("channel_open"), "the channel itself opened");
+    fs.rmSync(file, { recursive: true });
+  });
+
   test("the create count is one per link: a second device's channel shares it (Channels)", async () => {
     const dir = path.join(tmp, "chan-share");
     const devs = [crypto.randomUUID(), crypto.randomUUID()].map((id) => ({ id, kp: noise.generateKeyPair() }));

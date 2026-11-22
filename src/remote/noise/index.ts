@@ -8,6 +8,7 @@
  * Only types and factories are exported: the classes stay internal, so nothing here can be subclassed or built
  * with a chosen ephemeral key (that exists only in the separate test build, see testing.ts).
  */
+import { NoiseError } from "./errors.js";
 import { HandshakeState, type HandshakeOptions } from "./handshake-state.js";
 import { Transport } from "./transport.js";
 
@@ -19,8 +20,23 @@ export type { Transport } from "./transport.js";
 export { REKEY_EVERY } from "./transport.js";
 export { prologue, uuidBytes, type Use } from "./prologue.js";
 
-/** A handshake with fresh ephemeral keys from the system CSPRNG. */
+const OPTION_KEYS = new Set(["pattern", "initiator", "prologue", "s", "rs", "psk"]);
+const EPHEMERAL_KEY = /^(e|ephemeral|ephemerals|ephemeralkey|ephemeralsecret|esk)$/i;
+
+/** Refuses an option this API does not have, naming the one that matters: the ephemeral key cannot be chosen. */
+function checkOptions(opts: object): void {
+  for (const key of Object.keys(opts)) {
+    if (OPTION_KEYS.has(key)) continue;
+    if (EPHEMERAL_KEY.test(key)) {
+      throw new NoiseError("INVALID", "this Noise API offers no way to fix the ephemeral key (only the test build does)");
+    }
+    throw new NoiseError("INVALID", "unknown handshake option");
+  }
+}
+
+/** A handshake with fresh ephemeral keys from the system CSPRNG. Options it does not know are an error. */
 export function createHandshake(opts: HandshakeOptions): HandshakeState {
+  checkOptions(opts);
   return new HandshakeState(opts);
 }
 

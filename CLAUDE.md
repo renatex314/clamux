@@ -82,6 +82,11 @@ How the tests isolate themselves (copy this for new tests):
   primitive of our own. Any change there needs the official vectors (`test/vectors/`), our vectors
   (`test-vectors/clamux-relay-v1.json`, regenerate with `npm run vectors` and review the diff: the Kotlin app consumes
   the same file) and a security review.
+- The Noise classes (`HandshakeState`, `SymmetricState`, `CipherState`, `Transport`, `NoiseError`) and their
+  prototypes are `Object.freeze`d (nothing in the process can swap `generateEphemeral`; the test build's subclass still
+  works). `createHandshake` refuses options it does not know: an ephemeral-key option says "this Noise API offers no way
+  to fix the ephemeral key". `test/noise.test.mjs` also runs the published build against the test build (KK, IKpsk2,
+  K, both directions, across the rekey).
 - `src/remote/noise/testing.ts` (fixed ephemerals) is built only by `tsup.test.config.ts` into `dist-test/`
   (`npm run build:test`, part of `npm test`; gitignored, not in `files`). `src/` never imports it, and
   `src/remote/noise/index.ts` exports only types and factories, so the published build cannot fix an ephemeral.

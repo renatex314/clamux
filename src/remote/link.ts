@@ -74,6 +74,13 @@ export interface RunOptions {
   print?: (line: string) => void;
 }
 
+/** A test knob's value: a finite number above zero, else `undefined` (the default applies). */
+export function positiveFinite(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
 /** Said after the reasons that stop the link until the person logs in again (exit 3, or 0 under the service). */
 const AFTER_LOGIN = " (then `clamux remote enable --autostart` if it ran as a service; it is not restarted by itself)";
 
@@ -91,8 +98,7 @@ export async function runLink(opts: RunOptions = {}): Promise<number> {
   // Test-only knob, read before the environment is scrubbed (like every CLAMUX_* setting).
   // Only ever shorter: a stray value in the environment cannot keep idle connections open longer.
   const idleMs = Math.min(IDLE_CLOSE_MS, Number(process.env.CLAMUX_TEST_LINK_IDLE_MS) || IDLE_CLOSE_MS);
-  const groupEnv = Number(process.env.CLAMUX_TEST_PUSH_GROUP_MS);
-  const pushGroupMs = Number.isFinite(groupEnv) && groupEnv > 0 ? groupEnv : undefined; // invalid: default; capped by Pusher
+  const pushGroupMs = positiveFinite(process.env.CLAMUX_TEST_PUSH_GROUP_MS); // invalid: default; capped by Pusher
   // Tests only, and only lower: the 5 s between remote creates would make a test suite crawl.
   const gapEnv = Number(process.env.CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS);
   const createIntervalMs = Number.isFinite(gapEnv) && gapEnv >= 0 && process.env.CLAMUX_TEST_REMOTE_CREATE_INTERVAL_MS !== "" ? gapEnv : undefined;

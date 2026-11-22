@@ -63,3 +63,8 @@ export class Transport {
     }
   }
 }
+
+// Nothing in this process can patch the class afterwards (e.g. swap `generateEphemeral` for a fixed key): the
+// prototype and the constructor are frozen. testing.ts subclasses it, which freezing does not prevent.
+Object.freeze(Transport.prototype);
+Object.freeze(Transport);
