@@ -76,6 +76,13 @@ for await (const line of prompts) {
   // FAKE_WIN32_INPUT=1: like ConPTY when the app reconfigures input, ask the terminal for win32-input-mode
   // (split in two writes, as can happen).
   if (process.env.FAKE_WIN32_INPUT === "1") { process.stdout.write("\x1b[?90"); await sleep(20); process.stdout.write("01h"); }
+  // FAKE_BARE_LF=1: draw like Antigravity CLI, with output processing off: a bare "\n" moves down without
+  // going back to column 0, and CSI n D moves sideways from there.
+  if (process.env.FAKE_BARE_LF === "1") {
+    spawnSync("stty", ["-opost"], { stdio: ["inherit", "ignore", "ignore"] });
+    process.stdout.write("   ABC\n\x1b[3DXYZ\r\n");
+    spawnSync("stty", ["opost"], { stdio: ["inherit", "ignore", "ignore"] });
+  }
   console.log("answer: " + line);
   log("assistant", [{ type: "thinking", thinking: "" }]);
   log("assistant", [{ type: "text", text: "answer: " + line }]);

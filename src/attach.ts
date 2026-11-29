@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { connect, readMessages, send } from "./ipc.js";
 import { pidAlive, readRegistry } from "./registry.js";
@@ -122,6 +123,21 @@ export function createPrefixFilter(): (chunk: string) => { out: string; detach: 
   };
 }
 
+/**
+ * Turns the terminal's output processing off (`stty -opost`) or back on. Node's raw mode keeps it on, so every
+ * "\n" written becomes "\r\n". An app under a pty in raw mode can rely on a bare "\n" moving down without going
+ * back to column 0 (Antigravity CLI does, then moves sideways with CSI n D); relayed through a terminal that adds
+ * the "\r", its drawing comes out shifted. While attached, bytes go to the terminal exactly as the app wrote them.
+ */
+function outputProcessing(on: boolean): void {
+  if (process.platform === "win32") return;
+  try {
+    spawnSync("stty", [on ? "opost" : "-opost"], { stdio: ["inherit", "ignore", "ignore"] });
+  } catch {
+    // leave the terminal as it is
+  }
+}
+
 /** Connects this terminal to the session until the user detaches or the session exits. */
 export async function attachSession(name: string): Promise<Result> {
   const info = readRegistry(name);
@@ -150,6 +166,7 @@ export async function attachSession(name: string): Promise<Result> {
       } catch {
         // not a TTY anymore
       }
+      outputProcessing(true);
       stdin.pause();
       stdout.write(RESTORE_TERMINAL);
       s.destroy();
@@ -199,6 +216,7 @@ export async function attachSession(name: string): Promise<Result> {
 
     stdout.write(ALT_SCREEN_ON + "\x1b[?9001l"); // plain keys, even if an earlier client left win32-input-mode on
     stdin.setRawMode(true);
+    outputProcessing(false);
     stdin.setEncoding("utf8");
     stdin.resume();
     stdin.on("data", onKey);
