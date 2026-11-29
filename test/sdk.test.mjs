@@ -171,6 +171,41 @@ describe("Clamux SDK", () => {
     assert.equal(cx.get("a").live, true);
   });
 
+  test("attach relays output byte for byte: a bare newline does not go back to column 0", { skip: process.platform === "win32" }, async () => {
+    const { Terminal } = (await import("@xterm/headless")).default;
+    process.env.FAKE_BARE_LF = "1";
+    try {
+      await cx.create("lf", { dir: tmp });
+    } finally {
+      delete process.env.FAKE_BARE_LF;
+    }
+    await cx.waitForIdle("lf", { timeoutMs: 8000 });
+    const term = new Terminal({ cols: 100, rows: 30, allowProposedApi: true });
+    const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "attach", "lf"], {
+      name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: process.env,
+    });
+    let out = "";
+    let exitCode = null;
+    p.onData((d) => { out += d; term.write(d); });
+    p.onExit((e) => (exitCode = e.exitCode));
+    const lines = () => {
+      const b = term.buffer.active;
+      return Array.from({ length: 30 }, (_, i) => b.getLine(b.baseY + i)?.translateToString(true) ?? "");
+    };
+    try {
+      for (let t = 0; t < 5000 && !/ready/.test(out); t += 50) await sleep(50);
+      p.write("draw\r");
+      for (let t = 0; t < 5000 && !lines().some((l) => l.includes("XYZ")); t += 50) await sleep(50);
+      await sleep(200);
+      assert.ok(lines().includes("   XYZ"), `XYZ under ABC, at column 3:\n${lines().join("\n")}`);
+    } finally {
+      p.write("\x02d");
+      for (let t = 0; t < 3000 && exitCode === null; t += 50) await sleep(50);
+      if (exitCode === null) p.kill();
+      await cx.kill("lf"); cx.forget("lf");
+    }
+  });
+
   test("attach does not pass Windows' win32-input-mode request on to the terminal", async () => {
     process.env.FAKE_WIN32_INPUT = "1";
     try {
