@@ -15,6 +15,20 @@ export const B = (t: string, c?: string): Seg => ({ t, c, bold: true });
 export const width = (l: Line) => l.reduce((n, s) => n + [...s.t].length, 0);
 
 /** Pads (or cuts) a line to exactly `w` columns. */
+/** The line without its first `n` columns (horizontal scrolling). */
+export function skip(l: Line, n: number): Line {
+  if (n <= 0) return l;
+  const out: Line = [];
+  let left = n;
+  for (const s of l) {
+    const chars = [...s.t];
+    if (left >= chars.length) { left -= chars.length; continue; }
+    out.push({ ...s, t: chars.slice(left).join("") });
+    left = 0;
+  }
+  return out;
+}
+
 export function pad(l: Line, w: number): Line {
   const out: Line = [];
   let n = 0;

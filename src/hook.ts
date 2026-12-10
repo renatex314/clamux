@@ -118,7 +118,8 @@ async function answer(name: string, event: string | undefined, p: Payload, befor
 
 export const DIAGRAM_REASON = [
   "[clamux diagram] Before finishing: draw what this turn changed, as /clamux:diagram describes.",
-  "A compact ASCII flow diagram (boxes for functions/routes/modules, arrows for calls and data; mark new vs changed),",
+  "A compact text diagram that fits 78 columns and 40 lines (boxes for functions/routes/modules, arrows for calls and data;",
+  "heavy borders ┏━┓ for new, dashed ┌╌╌┐ for changed, light ┌─┐ for existing),",
   "one line on the main decision, and save it with a Mermaid version to docs/diagrams/<date>-<topic>.md.",
   "Keep it short. Then stop.",
 ].join(" ");

@@ -63,7 +63,7 @@ Requires Node 20+ and the `claude` CLI (or `agy`) on your PATH. For the SDK, add
 | `Enter` | attach to it; press `Ctrl-b` then `d` to detach and come back to the dashboard. On a group: fold or unfold it (remembered the next time the dashboard opens) |
 | `Tab` | switch between the sessions, [metrics and economy](#usage-limits-and-economy) tabs |
 | `h` | hand off the selected session to a fresh conversation (see [Handoff](#handoff)) |
-| `v` | show the latest diagram of the selected session (`docs/diagrams/` in its folder) |
+| `v` | show the diagrams of the selected session (`docs/diagrams/` in its folder, newest first): `↑` `↓` / `PgUp` `PgDn` scroll, `←` `→` pan wide ones, `f` full screen, `[` `]` older/newer |
 | `n` | new session: asks for a name, then opens a folder picker (`↑` `↓` move, `Enter`/`→` open a folder, `Enter` on "✓ use this folder" picks it, `←`/`Backspace` go up, type to filter, or type a path starting with `/` or `~`); while typing the name, `Tab` switches between `claude` and `agy` and `↑` `↓` pick the [account](#accounts) |
 | `u` | new session that continues an existing conversation: asks for a name, then a Claude session UUID (or an agy conversation id); it starts in the directory that conversation ran in |
 | `i` | send keys: every key (`Esc`, `Ctrl-c`, arrows...) goes to the selected session while the dashboard stays on screen; `Ctrl-b` then `d` stops, `Ctrl-b` `Ctrl-b` sends a literal `Ctrl-b` |

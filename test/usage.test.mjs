@@ -302,6 +302,25 @@ describe("usage", () => {
     }
   });
 
+  test("diagram viewer: text diagrams, legend and decision without the Mermaid copy, scrolled both ways", () => {
+    const wide = "┌" + "─".repeat(118) + "┐";
+    const text = ["# Title", "", "## Diagram (text)", "", "```text", "FLOW", wide, ...Array.from({ length: 30 }, (_, i) => `row ${i}`), "```", "",
+      "Legend: ━ new", "", "Decision: because", "", "## Diagram (Mermaid)", "", "```mermaid", "flowchart TD", "  A --> B", "```", "", "Decision: repeated"].join("\n");
+    const flat = U.diagramContent(text).map((l) => l.map((s) => s.t).join(""));
+    assert.ok(flat.includes("FLOW") && flat.includes("Legend: ━ new") && flat.includes("Decision: because"), flat.join("\n"));
+    assert.ok(!flat.some((l) => /flowchart|Mermaid|repeated/.test(l)), flat.join("\n"));
+    const v = U.diagramLines({ file: "x/d.md", text, cols: 80, rows: 20, top: 0, left: 0, index: 0, count: 2 });
+    assert.equal(v.lines.length, 20);
+    assert.ok(v.maxTop > 0 && v.maxLeft > 0);
+    const str = (l) => l.map((s) => s.t).join("");
+    assert.match(str(v.lines[0]), /d\.md \(1\/2\).*lines 1-18 of \d+ · cols 1-76 of 120/);
+    assert.ok(v.lines.every((l) => [...str(l)].length === 80), "every row as wide as the box");
+    const end = U.diagramLines({ file: "x/d.md", text, cols: 80, rows: 20, top: 999, left: 999, index: 0, count: 1 });
+    assert.match(str(end.lines[0]), /cols 45-120 of 120/);
+    const bottom = U.diagramLines({ file: "x/d.md", text, cols: 80, rows: 20, top: 999, left: 0, index: 0, count: 1 });
+    assert.match(bottom.lines.map(str).join("\n"), /Decision: because/);
+  });
+
   test("dashboard: Tab switches to metrics and economy without breaking the layout", async () => {
     const cols = 160, rows = 46;
     const term = new xterm.Terminal({ cols, rows, allowProposedApi: true });
