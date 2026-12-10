@@ -12,7 +12,9 @@ import {
   defaultClaudeDir, newAccountDir, readAccounts, shareDefaults, writeAccounts, type Account,
 } from "./accounts.js";
 import { readConfig } from "./config.js";
-import { readFolded, readGroups, writeFolded, writeGroups, type Group } from "./groups.js";
+import {
+  EFFORTS, readFolded, readGroups, writeFolded, writeGroups, type ContextProfile, type Effort, type Group, type HandoffPolicy,
+} from "./groups.js";
 import { connect, readMessages, send, type Msg } from "./ipc.js";
 import { keyToBytes } from "./keys.js";
 import { HOME_DIR, RUN_DIR, SAVED_DIR, SETTINGS, STATUS_DIR, configFile, errorFile, screenFile, selfPath } from "./paths.js";
@@ -23,7 +25,9 @@ import { findClaudeSession, isUuid } from "./transcript.js";
 
 export { liveSessions } from "./registry.js";
 export { parseAgent, type Agent } from "./saved.js";
-export { readFolded, readGroups, writeFolded, type Group } from "./groups.js";
+export {
+  EFFORTS, readFolded, readGroups, writeFolded, type ContextProfile, type Effort, type Group, type HandoffPolicy,
+} from "./groups.js";
 export { readConfig, writeConfig, type Config } from "./config.js";
 export { accountEmail, defaultClaudeDir, readAccounts, type Account } from "./accounts.js";
 
@@ -43,13 +47,28 @@ export function expandDir(dir: string): string {
   return path.resolve(d);
 }
 
-function hookCommand(event?: string): string {
+/** A shell command that runs this clamux's CLI with `args` (parses in bash, cmd and PowerShell). */
+function cliCommand(args: string): string {
   const cli = selfPath();
   const winPath = cli.replace(/\\/g, "/");
   const base = process.platform === "win32"
-    ? `node ${winPath.includes(" ") ? `"${winPath}"` : winPath} hook`
-    : `'${process.execPath.replace(/'/g, `'\\''`)}' '${cli.replace(/'/g, `'\\''`)}' hook`;
-  return event ? `${base} ${event}` : base;
+    ? `node ${winPath.includes(" ") ? `"${winPath}"` : winPath}`
+    : `'${process.execPath.replace(/'/g, `'\\''`)}' '${cli.replace(/'/g, `'\\''`)}'`;
+  return `${base} ${args}`;
+}
+
+function hookCommand(event?: string): string {
+  return cliCommand(event ? `hook ${event}` : "hook");
+}
+
+/** Lifecycle hooks plus the status line, as Claude Code settings. */
+function baseSettings(): Record<string, unknown> {
+  const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "SessionEnd"];
+  const command = hookCommand();
+  const hooks = Object.fromEntries(events.map((e) => [e, [{ hooks: [{ type: "command", command }] }]]));
+  // Only clamux sessions get this status line: it comes with their --settings, the user's own settings are untouched.
+  const statusLine = { type: "command", command: cliCommand("statusline"), padding: 0, refreshInterval: 15 };
+  return { hooks, statusLine };
 }
 
 /**
@@ -58,11 +77,26 @@ function hookCommand(event?: string): string {
  * Windows it is a plain `node "path" hook` with forward slashes.
  */
 export function writeSettings(): void {
-  const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "SessionEnd"];
-  const command = hookCommand();
-  const hooks = Object.fromEntries(events.map((e) => [e, [{ hooks: [{ type: "command", command }] }]]));
   fs.mkdirSync(HOME_DIR, { recursive: true });
-  fs.writeFileSync(SETTINGS, JSON.stringify({ hooks }, null, 2));
+  fs.writeFileSync(SETTINGS, JSON.stringify(baseSettings(), null, 2));
+}
+
+/**
+ * The settings file a session runs with: the shared one, unless its group turns plugins off; then a file of its own
+ * with the same hooks and status line plus those plugins disabled. Undefined means the shared file.
+ */
+export function writeSessionSettings(name: string, profile: ContextProfile | undefined): string | undefined {
+  const file = path.join(RUN_DIR, "settings", `${name}.settings.json`);
+  if (!profile?.disablePlugins?.length) {
+    fs.rmSync(file, { force: true });
+    return undefined;
+  }
+  const settings = baseSettings();
+  settings.enabledPlugins = Object.fromEntries(profile.disablePlugins.map((p) => [p, false]));
+  // In a folder of their own: RUN_DIR's *.json files are session registrations.
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(settings, null, 2));
+  return file;
 }
 
 export const agyHooksFile = () => path.join(os.homedir(), ".gemini", "config", "hooks.json");
@@ -325,6 +359,7 @@ export function setGroup(
   name: string,
   fields: {
     dir?: string | null; notify?: boolean | null; agent?: Agent | "gemini" | null; args?: string[] | null; account?: string | null;
+    effort?: string | null; handoff?: HandoffPolicy | null; profile?: ContextProfile | null;
   },
 ): Result {
   if (!validName(name)) return fail("INVALID", "group name may only contain letters, digits, - and _ (max 32 characters)");
@@ -360,6 +395,30 @@ export function setGroup(
     if (!fields.account) delete g.account;
     else if (!readAccounts()[fields.account]) return fail("NOT_FOUND", `no account '${fields.account}' (clamux account ls)`);
     else g.account = fields.account;
+  }
+  if (fields.effort !== undefined) {
+    if (!fields.effort) delete g.effort;
+    else if (!EFFORTS.includes(fields.effort as Effort)) return fail("INVALID", `effort must be one of ${EFFORTS.join(", ")}`);
+    else g.effort = fields.effort as Effort;
+  }
+  if (fields.handoff !== undefined) {
+    if (fields.handoff === null) delete g.handoff;
+    else {
+      const h = { ...g.handoff, ...fields.handoff };
+      if (h.at !== undefined && (!Number.isFinite(h.at) || h.at < 20_000)) return fail("INVALID", "handoff threshold must be at least 20000 tokens");
+      if (h.mode !== undefined && !["suggest", "auto", "off"].includes(h.mode)) return fail("INVALID", "handoff mode must be suggest, auto or off");
+      for (const k of Object.keys(h) as Array<keyof HandoffPolicy>) if (h[k] === undefined || h[k] === null || h[k] === "") delete h[k];
+      if (Object.keys(h).length) g.handoff = h; else delete g.handoff;
+    }
+  }
+  if (fields.profile !== undefined) {
+    if (fields.profile === null) delete g.profile;
+    else {
+      const p: ContextProfile = { ...g.profile, ...fields.profile };
+      if (p.mcp === undefined) delete p.mcp;
+      if (!p.disablePlugins?.length) delete p.disablePlugins;
+      if (Object.keys(p).length) g.profile = p; else delete g.profile;
+    }
   }
   writeGroups({ ...groups, [name]: g });
   return { ok: true };
@@ -455,20 +514,35 @@ async function startHost(
 ): Promise<Result> {
   const accountDir = account ? readAccounts()[account]?.dir : undefined;
   if (account && !accountDir) return fail("NOT_FOUND", `account '${account}' no longer exists (clamux account ls)`);
+  let settings: string | undefined;
   if (agent === "agy") {
     try {
       writeAgyHooks();
     } catch (e) {
       return fail("HOST_FAILED", e instanceof Error ? e.message : String(e));
     }
-  } else writeSettings();
+  } else {
+    writeSettings();
+    // The group's effort and context profile apply at every start, so changing the group changes resumed sessions too.
+    const sv = readSaved(name);
+    const g = sv?.group ? readGroups()[sv.group] : undefined;
+    settings = writeSessionSettings(name, g?.profile);
+    const extra: string[] = [];
+    if (g?.effort && !claudeArgs.includes("--effort")) extra.push("--effort", g.effort);
+    if (g?.profile?.mcp && !claudeArgs.includes("--mcp-config")) {
+      const { writeMcpConfig } = await import("./usage/profile.js");
+      const file = writeMcpConfig(name, g.profile.mcp, accountDir ?? defaultClaudeDir(), cwd);
+      extra.push("--strict-mcp-config", "--mcp-config", file);
+    }
+    claudeArgs = [...extra, ...claudeArgs];
+  }
   // Applied at every start, not stored with the session, so turning it off also affects resumed sessions.
   const skip = "--dangerously-skip-permissions";
   if (agent === "claude" && readConfig().skipPermissions && !claudeArgs.includes(skip)) claudeArgs = [skip, ...claudeArgs];
   removeStatus(name);
   removeRunFiles(name);
   fs.mkdirSync(RUN_DIR, { recursive: true });
-  const cfg: HostConfig = { cwd, agent, claudeArgs, cols: DEFAULT_COLS, rows: DEFAULT_ROWS };
+  const cfg: HostConfig = { cwd, agent, claudeArgs, cols: DEFAULT_COLS, rows: DEFAULT_ROWS, ...(settings ? { settings } : {}) };
   fs.writeFileSync(configFile(name), JSON.stringify(cfg));
 
   const host = spawn(process.execPath, [selfPath(), "host", name], {

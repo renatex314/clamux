@@ -44,4 +44,10 @@ For permission and folder-trust prompts, show the user what the session is askin
 - Give each session a self-contained prompt: it does not see this conversation.
 - Report to the user which sessions you started, in which directories, and the name to find them by.
 - Kill sessions you started once they are done, unless the user wants to keep working in them.
+
+## Saving the usage limit
+
+- Read answers with \`ask\`, \`wait_for_session\` and \`get_answer\`, not by polling \`read_screen\`: every screen you read stays in your context and is re-read by each of your later requests. Use \`read_screen\` only for a session that is \`waiting\`.
+- \`usage_summary\` reports the usage limits (with their projection to the reset), cost and where it goes. Check it before starting many sessions at once.
+- A session whose context has grown large (over ~120k tokens) costs more on every turn. \`handoff_session\` makes it write a handoff document and continue from it in a fresh conversation, under the same name; pass \`model\` to continue on a cheaper one for routine follow-up work.
 `;

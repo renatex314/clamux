@@ -11,7 +11,7 @@ import { configFile, SETTINGS } from "./paths.js";
 import {
   accountEmail, accountMembers, addAccount, capturePane, cleanStale, createSession, defaultClaudeDir, forgetSession,
   groupMembers, cloneSession, killSession, liveSessions, moveSession, readAccounts, readConfig, readGroups, removeAccount, removeGroup, renameSession,
-  resumeSession, sendPrompt, setGroup, writeConfig, type Result,
+  resumeSession, sendPrompt, setGroup, writeConfig, type HandoffPolicy, type Result,
 } from "./sessions.js";
 
 const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) sessions, with live working/idle status.
@@ -31,7 +31,10 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
   clamux forget <name>            delete a stopped session and its saved record
   clamux clean                    remove status files of sessions that are gone
   clamux group ls                 list groups and their defaults
-  clamux group set <group> [--dir <dir>|--no-dir] [-A <account>|--no-account] [-a claude|agy] [--notify|--no-notify] [-- <agent args>]
+  clamux group set <group> [--dir <dir>|--no-dir] [-A <account>|--no-account] [-a claude|agy] [--notify|--no-notify]
+                  [--effort low|medium|high|xhigh|max|--no-effort] [--handoff-at <tokens>] [--handoff suggest|auto|off]
+                  [--handoff-idle|--no-handoff-idle] [--handoff-model <model>] [--mcp a,b|--all-mcp]
+                  [--disable-plugin <id>...|--all-plugins] [-- <agent args>]
                                   create a group, or change its defaults for new sessions
   clamux group rm <group>         delete a group (its sessions stay, without a group)
   clamux group move <name> [group]  put a session in a group (no group: take it out)
@@ -45,7 +48,15 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
   clamux config skip-permissions on|off
                                   start every Claude Code session with --dangerously-skip-permissions
   clamux notify                   show a test desktop notification (and why it failed, if it did)
-  clamux setup [--remove]         register the MCP server and a usage skill with Claude Code and agy
+  clamux stats [--days N] [-A <account>] [-g <group>] [--json]
+                                  usage: limits, cost per day/project/model, tools, where the limit goes
+  clamux handoff <name> [--model <model>] [--yes]
+                                  continue a long conversation in a fresh one, from a summary it writes itself
+  clamux profile ls|measure [-A <account>] [--dir <dir>]
+                                  what each MCP server and plugin adds to every request
+  clamux diagram auto on|off [<name>]
+                                  draw a diagram of what changed at the end of every turn (default off)
+  clamux setup [--remove]         register the MCP server, the usage skill and the Claude Code plugin
   clamux remote login|logout      remote access from the clamux-mobile app (opt-in; see clamux remote help)
 
 Status comes from lifecycle hooks (loaded per session via \`claude --settings\` for Claude Code,
@@ -105,6 +116,10 @@ function group([sub, ...rest]: string[], agentArgs: string[]): void {
           ...(g.agent ? [`agent: ${g.agent}`] : []),
           ...(g.account ? [`account: ${g.account}`] : []),
           ...(g.args?.length ? [`args: ${g.args.join(" ")}`] : []),
+          ...(g.effort ? [`effort: ${g.effort}`] : []),
+          ...(g.handoff ? [`handoff: ${g.handoff.mode ?? "suggest"} at ${g.handoff.at ?? 120000}${g.handoff.idle ? " +idle" : ""}${g.handoff.model ? ` -> ${g.handoff.model}` : ""}`] : []),
+          ...(g.profile?.mcp ? [`mcp: ${g.profile.mcp.join(",") || "(none)"}`] : []),
+          ...(g.profile?.disablePlugins?.length ? [`plugins off: ${g.profile.disablePlugins.join(",")}`] : []),
         ];
         const ss = members.get(n) ?? [];
         console.log(`${n}  ${parts.join("  ")}\n  sessions: ${ss.length ? ss.sort().join(", ") : "-"}`);
@@ -124,6 +139,17 @@ function group([sub, ...rest]: string[], agentArgs: string[]): void {
           "no-args": { type: "boolean" },
           account: { type: "string", short: "A" },
           "no-account": { type: "boolean" },
+          effort: { type: "string" },
+          "no-effort": { type: "boolean" },
+          "handoff-at": { type: "string" },
+          handoff: { type: "string" },
+          "handoff-idle": { type: "boolean" },
+          "no-handoff-idle": { type: "boolean" },
+          "handoff-model": { type: "string" },
+          mcp: { type: "string" },
+          "all-mcp": { type: "boolean" },
+          "disable-plugin": { type: "string", multiple: true },
+          "all-plugins": { type: "boolean" },
         },
       });
       const [name] = positionals;
@@ -136,6 +162,14 @@ function group([sub, ...rest]: string[], agentArgs: string[]): void {
         agent: values.agent as "claude" | "agy" | "gemini" | undefined,
         args: values["no-args"] ? null : agentArgs.length ? agentArgs : undefined,
         account: values["no-account"] ? null : values.account,
+        effort: values["no-effort"] ? null : values.effort,
+        handoff: handoffFields(values),
+        profile: values["all-mcp"] || values.mcp !== undefined || values["disable-plugin"] || values["all-plugins"]
+          ? {
+            mcp: values["all-mcp"] ? undefined : values.mcp !== undefined ? values.mcp.split(",").map((x) => x.trim()).filter(Boolean) : readGroups()[name]?.profile?.mcp,
+            disablePlugins: values["all-plugins"] ? [] : values["disable-plugin"] ?? readGroups()[name]?.profile?.disablePlugins,
+          }
+          : undefined,
       }));
       return void console.log(`${isNew ? "created" : "updated"} group '${name}'`);
     }
@@ -207,6 +241,20 @@ function account([sub, ...rest]: string[]): void {
   }
 }
 
+function handoffFields(v: Record<string, unknown>): HandoffPolicy | undefined {
+  const h: HandoffPolicy = {};
+  if (typeof v["handoff-at"] === "string") {
+    const n = Number(String(v["handoff-at"]).replace(/k$/i, "000"));
+    if (!Number.isFinite(n)) die("--handoff-at takes a number of tokens, e.g. 120000 or 120k");
+    h.at = n;
+  }
+  if (typeof v.handoff === "string") h.mode = v.handoff as HandoffPolicy["mode"];
+  if (v["handoff-idle"]) h.idle = true;
+  if (v["no-handoff-idle"]) h.idle = false;
+  if (typeof v["handoff-model"] === "string") h.model = v["handoff-model"];
+  return Object.keys(h).length ? h : undefined;
+}
+
 async function main(): Promise<void> {
   let argv = process.argv.slice(2);
   let claudeArgs: string[] = [];
@@ -215,6 +263,10 @@ async function main(): Promise<void> {
 
   const [cmd = "tui", ...rest] = argv;
   if (cmd === "hook") return runHook(rest[0]);
+  if (cmd === "statusline") { // run by Claude Code in clamux sessions, often: keep it light
+    const { runStatusLine } = await import("./usage/statusline.js");
+    return runStatusLine();
+  }
   if (cmd === "host") { // internal: the detached process that owns one session
     const name = rest[0] ?? die("usage: clamux host <name>");
     const { hostMain } = await import("./host.js");
@@ -382,6 +434,26 @@ async function main(): Promise<void> {
       return void console.log(value === "on"
         ? "Claude Code sessions now start with --dangerously-skip-permissions (from the next start or resume; Claude asks to confirm it once)"
         : "Claude Code sessions start with normal permission prompts again (from the next start or resume)");
+    }
+    case "stats": {
+      const { runStats } = await import("./usage/commands.js");
+      return runStats(rest);
+    }
+    case "card": {
+      const { runCard } = await import("./usage/commands.js");
+      return runCard(rest);
+    }
+    case "profile": {
+      const { runProfile } = await import("./usage/commands.js");
+      return runProfile(rest);
+    }
+    case "handoff": {
+      const { runHandoff } = await import("./usage/commands.js");
+      return runHandoff(rest);
+    }
+    case "diagram": {
+      const { runDiagram } = await import("./usage/commands.js");
+      return runDiagram(rest);
     }
     case "clean": {
       const stale = cleanStale();

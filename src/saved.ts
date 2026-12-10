@@ -22,6 +22,10 @@ export interface Saved {
   group?: string | null;
   /** The Claude Code account (see accounts.ts) it runs under; none means the default one. */
   account?: string | null;
+  /** How many conversations this session has had through handoffs (1 before the first). */
+  generation?: number;
+  /** Draw a diagram of what changed at the end of every turn (`clamux diagram auto on`). */
+  diagramAuto?: boolean;
   savedAt: number;
 }
 

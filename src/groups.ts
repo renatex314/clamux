@@ -14,6 +14,33 @@ export interface Group {
   args?: string[];
   /** Claude Code account new sessions run under. */
   account?: string;
+  /** Reasoning effort for Claude Code sessions (`--effort`), applied at every start and resume. */
+  effort?: Effort;
+  /** When to hand a long conversation over to a fresh one (see handoff.ts). */
+  handoff?: HandoffPolicy;
+  /** What the group's Claude Code sessions load into their context (see profile.ts). */
+  profile?: ContextProfile;
+}
+
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+
+export interface HandoffPolicy {
+  /** Context size (tokens) from which a handoff is suggested or done. Default 120,000. */
+  at?: number;
+  /** "suggest" (default): shown in the status line and dashboard; "auto": done when a turn ends above `at`. */
+  mode?: "suggest" | "auto" | "off";
+  /** Also hand off a session left idle past the prompt cache lifetime (5 min) with a large context. */
+  idle?: boolean;
+  /** Model to continue with after the handoff (e.g. a cheaper one); unset keeps the current one. */
+  model?: string;
+}
+
+export interface ContextProfile {
+  /** MCP servers the sessions load; every other one is left out. Unset loads them all. */
+  mcp?: string[];
+  /** Plugins turned off for these sessions ("name@marketplace"). */
+  disablePlugins?: string[];
 }
 
 const GROUPS = path.join(HOME_DIR, "groups.json");
