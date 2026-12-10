@@ -8,3 +8,4 @@ export { renderStats, renderCard } from "./text.js";
 export { estimateHandoff, handoffContext } from "../handoff.js";
 export { mcpServers, writeMcpConfig, installedPlugins } from "./profile.js";
 export { pluginFiles, writePlugin } from "../plugin.js";
+export { diagramContent, diagramLines } from "./views.js";

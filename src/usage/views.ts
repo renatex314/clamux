@@ -4,7 +4,7 @@ import type { Group } from "../groups.js";
 import type { Row } from "../status.js";
 import { fmtClock, fmtDur, fmtLeft, fmtPct, fmtTok, fmtUsd } from "./format.js";
 import type { Live, LimitStatus, WindowStatus } from "./limits.js";
-import { B, D, S, box, hbar, meter, side, split, vchart, width, type Line, type Seg } from "./lines.js";
+import { B, D, S, box, hbar, meter, side, skip, split, vchart, width, type Line, type Seg } from "./lines.js";
 import type { Measured } from "./profile.js";
 import type { Report } from "./report.js";
 
@@ -422,21 +422,61 @@ export function handoffLines(h: {
   return box(`handoff · ${h.name}`, lines, W, undefined, "yellow");
 }
 
-/** Latest diagram file in the session's docs/diagrams, as lines (the first fenced block, else the start). */
-export function diagramLines(file: string | null, text: string | null, cols: number): Line[] {
-  if (!file || text === null) {
-    return box("diagram", [[D("No diagram for this session yet.")], [], [S("Ask for one in the session with "), B("/clamux:diagram"), S(", or turn on the automatic one:")],
-      [D("  clamux diagram auto on <session>")]], Math.min(cols, 100), undefined, "magenta");
+/**
+ * A diagram file as lines to show: every text diagram, the headings, legend and decision; not the Mermaid version,
+ * which is for other viewers (a section whose heading names Mermaid, or a ```mermaid block).
+ */
+export function diagramContent(text: string): Line[] {
+  const out: Line[] = [];
+  let fence: string | null = null;
+  let skipSection = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const l = raw.replace(/\t/g, "    ");
+    if (fence !== null) {
+      if (l.startsWith("```")) { fence = null; continue; }
+      if (fence !== "mermaid" && !skipSection) out.push([S(l)]);
+      continue;
+    }
+    if (l.startsWith("```")) { fence = l.slice(3).trim().toLowerCase(); continue; }
+    const h = /^(#{1,6})\s+(.*)$/.exec(l);
+    if (h) {
+      skipSection = /mermaid/i.test(h[2]!);
+      if (skipSection) continue;
+      if (out.length && out[out.length - 1]!.length) out.push([]);
+      out.push([B(h[2]!.replace(/`/g, ""), h[1]!.length === 1 ? "magenta" : "cyan")]);
+      continue;
+    }
+    if (skipSection) continue;
+    if (!l.trim()) { if (out.length && out[out.length - 1]!.length) out.push([]); continue; }
+    out.push([D(l.replace(/`/g, ""))]);
   }
-  const lines = text.split(/\r?\n/);
-  const start = lines.findIndex((l) => l.startsWith("```") && !l.startsWith("```mermaid"));
-  const body: string[] = [];
-  if (start >= 0) {
-    for (let i = start + 1; i < lines.length && !lines[i]!.startsWith("```"); i++) body.push(lines[i]!);
-  } else body.push(...lines.slice(0, 40));
-  const rest = lines.filter((l) => !l.startsWith("```")).filter((l) => /^(\*\*|Decision|Decisão|- )/.test(l)).slice(0, 4);
-  const w = Math.min(cols, Math.max(60, ...body.map((l) => [...l].length + 4)));
-  return box(`diagram · ${path.basename(file)}`, [...body.map((l) => [S(l)]), [], ...rest.map((l) => [D(l)])], w, undefined, "magenta");
+  while (out.length && !out[out.length - 1]!.length) out.pop();
+  return out;
+}
+
+export interface DiagramView { lines: Line[]; maxTop: number; maxLeft: number }
+
+/** The diagram viewer: a box `cols` x `rows` showing the part of the diagram at (top, left). */
+export function diagramLines(d: { file: string | null; text: string | null; cols: number; rows: number; top: number; left: number; index: number; count: number }): DiagramView {
+  if (!d.file || d.text === null) {
+    const lines = box("diagram", [[D("No diagram for this session yet.")], [], [S("Ask for one in the session with "), B("/clamux:diagram"), S(", or turn on the automatic one:")],
+      [D("  clamux diagram auto on <session>")]], Math.min(d.cols, 100), undefined, "magenta");
+    return { lines, maxTop: 0, maxLeft: 0 };
+  }
+  const content = diagramContent(d.text);
+  const innerW = Math.max(10, d.cols - 4);
+  const innerH = Math.max(3, d.rows - 2);
+  const widest = Math.max(0, ...content.map(width));
+  const maxTop = Math.max(0, content.length - innerH);
+  const maxLeft = Math.max(0, widest - innerW);
+  const top = Math.min(d.top, maxTop), left = Math.min(d.left, maxLeft);
+  const shown = content.slice(top, top + innerH).map((l) => skip(l, left));
+  while (shown.length < innerH) shown.push([]);
+  const pos: string[] = [];
+  if (maxTop) pos.push(`lines ${top + 1}-${Math.min(content.length, top + innerH)} of ${content.length}`);
+  if (maxLeft) pos.push(`cols ${left + 1}-${Math.min(widest, left + innerW)} of ${widest}`);
+  const title = `diagram · ${path.basename(d.file)}${d.count > 1 ? ` (${d.index + 1}/${d.count})` : ""}`;
+  return { lines: box(title, shown, Math.min(d.cols, Math.max(60, widest + 4)), pos.join(" · ") || undefined, "magenta"), maxTop, maxLeft };
 }
 
 export { width };

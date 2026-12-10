@@ -52,7 +52,7 @@ type Mode =
   | { kind: "confirm"; question: string; run: () => void | Promise<void> }
   | { kind: "handoff"; name: string; phase: "ask" | "writing" | "review" | "clearing"; doc: string | null; model: string | null; switchTo: string | null }
   | { kind: "profile"; group: string; items: ProfileItem[]; sel: number; measuring: boolean }
-  | { kind: "diagram"; name: string; file: string | null; text: string | null };
+  | { kind: "diagram"; name: string; files: string[]; idx: number; top: number; left: number; full: boolean };
 
 interface Action { attach: string }
 
@@ -127,16 +127,23 @@ function readEconomyEvents(): { trims: number; trimmedChars: number; rereads: nu
   return out;
 }
 
-/** The newest diagram under the session's docs/diagrams. */
-function latestDiagram(cwd: string): { file: string | null; text: string | null } {
+/** The diagrams under the session's docs/diagrams, newest first. */
+function listDiagrams(cwd: string): string[] {
   const dir = path.join(cwd, "docs", "diagrams");
   try {
     const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => path.join(dir, f));
-    files.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    const f = files[0];
-    return f ? { file: f, text: fs.readFileSync(f, "utf8") } : { file: null, text: null };
+    return files.map((f) => [f, fs.statSync(f).mtimeMs] as const).sort((a, b) => b[1] - a[1]).map(([f]) => f);
   } catch {
-    return { file: null, text: null };
+    return [];
+  }
+}
+
+function readText(file: string | undefined): string | null {
+  if (!file) return null;
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
   }
 }
 
@@ -326,17 +333,14 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     if (mode.kind === "keys") return; // everything goes to the session
     if (key.ctrl && ch === "c") return exit();
     if (mode.kind === "new-dir" || mode.kind === "group-dir") return; // the folder picker has the keyboard
-    if (mode.kind === "diagram") {
-      if (key.escape || key.return || ch === "q" || ch === "v") toList();
-      return;
-    }
+    if (mode.kind === "diagram") return diagramKeys(ch, key);
     if (mode.kind === "handoff") return handoffKeys(ch, key);
     if (mode.kind === "profile") return profileKeys(ch, key);
     if (mode.kind === "list" && key.tab) return setTab(TABS[(TABS.indexOf(tab) + (key.shift ? TABS.length - 1 : 1)) % TABS.length]!);
     if (mode.kind === "list" && tab !== "sessions") return usageKeys(ch, key);
     if (mode.kind === "list") {
       if (ch === "h" && sel) return openHandoff(sel.name);
-      if (ch === "v" && sel) return setMode({ kind: "diagram", name: sel.name, ...latestDiagram(sel.cwd) });
+      if (ch === "v" && sel) return setMode(openDiagram(sel.name, sel.cwd));
       if (ch === "q") return exit();
       if (key.upArrow || ch === "k") return move(-1);
       if (key.downArrow || ch === "j") return move(1);
@@ -448,6 +452,30 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   type Key = Parameters<Parameters<typeof useInput>[0]>[1];
   const liveRows = rows.filter((r) => r.live);
   const viewH = Math.max(3, termRows - 5);
+
+  const openDiagram = (name: string, cwd: string): Mode => ({ kind: "diagram", name, files: listDiagrams(cwd), idx: 0, top: 0, left: 0, full: false });
+  // Set while drawing: how far the diagram on screen can scroll.
+  const diagMax = useRef({ top: 0, left: 0, page: 10 });
+  const diagramKeys = (ch: string, key: Key) => {
+    if (mode.kind !== "diagram") return;
+    if (key.escape || ch === "q" || ch === "v") return toList();
+    const m = diagMax.current;
+    const clamp = (top: number, left: number) => setMode({ ...mode, top: Math.max(0, Math.min(m.top, top)), left: Math.max(0, Math.min(m.left, left)) });
+    if (key.upArrow || ch === "k") return clamp(mode.top - 1, mode.left);
+    if (key.downArrow || ch === "j") return clamp(mode.top + 1, mode.left);
+    if (key.pageUp || ch === "K") return clamp(mode.top - m.page, mode.left);
+    if (key.pageDown || ch === "J" || ch === " ") return clamp(mode.top + m.page, mode.left);
+    if (key.leftArrow || ch === "h") return clamp(mode.top, mode.left - 8);
+    if (key.rightArrow || ch === "l") return clamp(mode.top, mode.left + 8);
+    if (ch === "g" || key.home) return clamp(0, 0);
+    if (ch === "G" || key.end) return clamp(m.top, mode.left);
+    if (ch === "f" || key.return) return setMode({ ...mode, full: !mode.full, top: 0, left: 0 });
+    // [ older, ] newer
+    if ((ch === "[" || ch === "]") && mode.files.length > 1) {
+      const idx = Math.max(0, Math.min(mode.files.length - 1, mode.idx + (ch === "[" ? 1 : -1)));
+      return setMode({ ...mode, idx, top: 0, left: 0 });
+    }
+  };
 
   const openHandoff = (name: string) => {
     const row = rows.find((r) => r.name === name);
@@ -576,7 +604,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
       const cur = liveRows[Math.min(mSel, n - 1)];
       if (key.return && cur) { onAction({ attach: cur.name }); return exit(); }
       if (ch === "h" && cur) return openHandoff(cur.name);
-      if (ch === "v" && cur) return setMode({ kind: "diagram", name: cur.name, ...latestDiagram(cur.cwd) });
+      if (ch === "v" && cur) return setMode(openDiagram(cur.name, cur.cwd));
       if (ch === "e" && report) {
         try { return setMsg(`exported ${exportCsv(report)}`); } catch (e) { return setMsg(e instanceof Error ? e.message : String(e)); }
       }
@@ -719,7 +747,25 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   } else if (mode.kind === "profile") {
     overlay = profileLines({ group: mode.group, groups: groupNames, items: mode.items, sel: mode.sel, cols: W, measuring: mode.measuring, baseTokens: report?.econ.baseTokens ?? 0 });
   } else if (mode.kind === "diagram") {
-    overlay = diagramLines(mode.file, mode.text, W);
+    const file = mode.files[mode.idx] ?? null;
+    const h = mode.full ? termRows - 2 : bodyH;
+    const v = diagramLines({ file, text: readText(file ?? undefined), cols: mode.full ? cols - 1 : W - 2, rows: h, top: mode.top, left: mode.left, index: mode.idx, count: mode.files.length });
+    diagMax.current = { top: v.maxTop, left: v.maxLeft, page: Math.max(1, h - 4) };
+    overlay = v.lines;
+  }
+  const diagramFooter = mode.kind === "diagram"
+    ? `↑↓ j/k scroll  PgUp/PgDn  ←→ h/l pan  g/G top/end${mode.files.length > 1 ? "  [ ] older/newer" : ""}  f ${mode.full ? "exit full screen" : "full screen"}  esc back`
+    : "";
+  if (mode.kind === "diagram" && mode.full && overlay) {
+    // Full screen: the diagram alone, with one line of keys.
+    return (
+      <Box flexDirection="column" height={termRows - 1}>
+        <Box height={termRows - 2} flexShrink={0} overflow="hidden">
+          <Lines lines={overlay.slice(0, termRows - 2)} />
+        </Box>
+        <Text dimColor wrap="truncate-end">{diagramFooter}</Text>
+      </Box>
+    );
   }
 
   return (
@@ -869,7 +915,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
         )}
         {mode.kind === "profile" && <Text dimColor wrap="truncate-end">↑↓ choose  space on/off  ←→ group  m measure  a all on  ⏎ save  esc cancel</Text>}
         {mode.kind === "handoff" && <Text dimColor wrap="truncate-end">{mode.phase === "review" ? "y clear and continue from the document  n keep the conversation" : mode.phase === "ask" ? "h hand off  s hand off and switch model  esc not now" : "working..."}</Text>}
-        {mode.kind === "diagram" && <Text dimColor wrap="truncate-end">esc / v: back</Text>}
+        {mode.kind === "diagram" && <Text dimColor wrap="truncate-end">{diagramFooter}</Text>}
         {mode.kind === "list" && tab === "sessions" && (
           <Text dimColor wrap="truncate-end">
             {selGroup
