@@ -42,9 +42,10 @@ export function renderStats(r: Report, color: boolean): string {
   out.push(`${paint.bold(r.period === 1 ? "Today" : "Period")}  active ${fmtDur(t.activeS)} · cost ${fmtUsd(t.cost)} (${t.requests} requests) · tokens ${fmtTok(t.tokens)} (output ${fmtTok(t.out)}) · cache ${fmtPct(t.cachePct)}`);
   out.push(paint.dim("Costs are API list prices: on a subscription they show how much of the limit went where, not a bill."));
   out.push("");
-  out.push(paint.bold("Last 10 days"));
+  out.push(paint.bold("Last active days"));
   out.push(paint.dim("day          active  sessions   tokens  cache  5h peak      cost"));
-  for (const d of r.days.slice(0, 10)) {
+  // Today always, then only days with activity: a row of zeros says nothing.
+  for (const d of r.days.filter((x, i) => i === 0 || x.tokens > 0).slice(0, 10)) {
     const label = d.date === r.days[0]!.date ? `${d.date.slice(5)} today` : d.date.slice(5);
     const peak = d.peak5h === null ? "-" : fmtPct(d.peak5h);
     out.push(`${label.padEnd(12)} ${fmtDur(d.activeS).padStart(6)} ${String(d.sessions).padStart(9)} ${fmtTok(d.tokens).padStart(8)} ${(d.tokens ? fmtPct(d.cachePct) : "-").padStart(6)} ${(d.peak5h !== null && d.peak5h >= 100 ? paint.red(peak.padStart(8)) : peak.padStart(8))} ${fmtUsd(d.cost).padStart(9)}`);
