@@ -1,0 +1,16 @@
+{
+  "name": "clamux",
+  "owner": {
+    "name": "renatex314"
+  },
+  "metadata": {
+    "description": "clamux: run many Claude Code sessions, and see their usage and limits from inside them"
+  },
+  "plugins": [
+    {
+      "name": "clamux",
+      "source": "./plugin",
+      "description": "Usage limits, context and cost of this session and the others; diagrams of what was built; handoff to a fresh conversation."
+    }
+  ]
+}

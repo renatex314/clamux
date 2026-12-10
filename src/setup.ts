@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { childEnv } from "./env.js";
-import { selfPath } from "./paths.js";
+import { createRequire } from "node:module";
+import { HOME_DIR, selfPath } from "./paths.js";
+import { MARKETPLACE, PLUGIN, writePlugin } from "./plugin.js";
 import { agyHooksFile, removeAgyHooks, writeAgyHooks } from "./sessions.js";
 import { SKILL_MD } from "./skill.js";
 
@@ -12,6 +14,8 @@ const win = process.platform === "win32";
 
 const claudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
 const skillFile = () => path.join(claudeDir(), "skills", SERVER, "SKILL.md");
+/** Where setup writes the plugin marketplace it installs. */
+const pluginDir = () => path.join(HOME_DIR, "plugin");
 const agySkillFile = () => path.join(os.homedir(), ".gemini", "config", "skills", SERVER, "SKILL.md");
 
 function runCli(bin: string, args: string[]): { ok: boolean; out: string } {
@@ -61,6 +65,23 @@ export function setup(): { ok: boolean; lines: string[] } {
   fs.writeFileSync(skillFile(), SKILL_MD);
   lines.push(`installed the usage skill: ${skillFile()}`);
 
+  // The Claude Code plugin (/clamux:status, /clamux:stats, /clamux:diagram, /clamux:handoff), as a local marketplace
+  // whose commands run this install. Re-added each time so an upgrade replaces the old copy.
+  const pluginCmd = onPath(SERVER) ? [SERVER] : [process.execPath, selfPath()];
+  const version = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
+  writePlugin(pluginDir(), pluginCmd, version);
+  claude(["plugin", "uninstall", `${PLUGIN}@${MARKETPLACE}`, "--scope", "user"]);
+  claude(["plugin", "marketplace", "remove", MARKETPLACE]);
+  const market = claude(["plugin", "marketplace", "add", pluginDir()]);
+  const inst = market.ok ? claude(["plugin", "install", `${PLUGIN}@${MARKETPLACE}`, "--scope", "user"]) : market;
+  if (inst.ok) {
+    lines.push(`installed the Claude Code plugin (/clamux:status, /clamux:stats, /clamux:diagram, /clamux:handoff)`);
+  } else {
+    ok = false;
+    lines.push(`could not install the Claude Code plugin: ${inst.out}`);
+    lines.push(`  install it yourself: claude plugin marketplace add ${pluginDir()} && claude plugin install ${PLUGIN}@${MARKETPLACE}`);
+  }
+
   if (onPath("agy")) {
     runCli("agy", ["mcp", "remove", SERVER]);
     const agyAdded = runCli("agy", ["mcp", "add", SERVER, "--", ...cmd]);
@@ -87,6 +108,10 @@ export function unsetup(): { ok: boolean; lines: string[] } {
   const lines: string[] = [];
   const removed = claude(["mcp", "remove", SERVER, "--scope", "user"]);
   lines.push(removed.ok ? "removed the MCP server registration" : `MCP server: ${removed.out || "nothing to remove"}`);
+  const uninst = claude(["plugin", "uninstall", `${PLUGIN}@${MARKETPLACE}`, "--scope", "user"]);
+  claude(["plugin", "marketplace", "remove", MARKETPLACE]);
+  lines.push(uninst.ok ? "removed the Claude Code plugin" : "plugin: nothing to remove");
+  fs.rmSync(pluginDir(), { recursive: true, force: true });
   const dir = path.dirname(skillFile());
   const had = fs.existsSync(dir);
   fs.rmSync(dir, { recursive: true, force: true });
