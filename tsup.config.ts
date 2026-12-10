@@ -1,7 +1,12 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/cli.ts", "src/index.ts"],
+  entry: {
+    cli: "src/cli.ts",
+    index: "src/index.ts",
+    // Usage metrics internals, for the tests (the CLI loads them lazily).
+    usage: "src/usage/index.ts",
+  },
   format: ["esm"],
   target: "node20",
   splitting: true, // keeps the TUI (react/ink) in a lazily-imported chunk so `clamux hook` starts fast

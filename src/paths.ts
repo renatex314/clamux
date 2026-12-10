@@ -11,6 +11,10 @@ export const RUN_DIR = path.join(HOME_DIR, "run");
 /** One record per session that can be resumed after its host process is gone. */
 export const SAVED_DIR = path.join(HOME_DIR, "saved");
 export const SETTINGS = path.join(HOME_DIR, "settings.json");
+/** Usage metrics: the transcript index, usage-limit snapshots, live context of each session. */
+export const USAGE_DIR = path.join(HOME_DIR, "usage");
+/** Handoff documents and their history, per session. */
+export const HANDOFF_DIR = path.join(HOME_DIR, "handoff");
 
 export const registryFile = (name: string) => path.join(RUN_DIR, `${name}.json`);
 export const configFile = (name: string) => path.join(RUN_DIR, `${name}.cfg`);

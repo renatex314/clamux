@@ -217,5 +217,28 @@ export async function runMcp(): Promise<void> {
     return text(`Forgot '${n}'.`);
   }));
 
+  server.registerTool("usage_summary", {
+    title: "Usage summary",
+    description: "How much of the Claude usage limits is used (5-hour and weekly windows, with a projection to the reset), cost per day, project, model and tool, and where the limit goes (fixed context, tool results, cache rewrites). Costs are API list prices. Use it when the user asks about usage, limits or what is spending them.",
+    inputSchema: {
+      days: z.number().int().min(1).max(120).optional().describe("Days back from today (1 = today, the default)."),
+      account: z.string().optional().describe("Only this Claude account ('default' for the default login)."),
+    },
+    annotations: { readOnlyHint: true },
+  }, ({ days, account }) => run(async () => {
+    const r = await cx.usage({ days, account });
+    const { renderStats } = await import("./usage/text.js");
+    return text(renderStats(r, false));
+  }));
+
+  server.registerTool("handoff_session", {
+    title: "Hand off a session",
+    description: "Continue a session's long conversation in a fresh one: the session writes a handoff document (goal, decisions, files, state, next steps), its conversation is cleared, and it continues from the document under the same name. Every request re-reads the whole context, so this makes later turns much cheaper. Only between turns (idle). Optionally switch model afterwards.",
+    inputSchema: { name, model: z.string().optional().describe("Model to continue with, e.g. 'sonnet'.") },
+  }, ({ name: n, model }) => run(async () => {
+    const r = await cx.handoff(n, { model });
+    return text(`Handed off '${n}': it now runs generation ${r.generation} from this document.\n\n${r.document}`);
+  }));
+
   await server.connect(new StdioServerTransport());
 }

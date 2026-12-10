@@ -19,6 +19,8 @@ export interface Status {
   transcript_path?: string | null;
   /** The agent finished a turn that nobody has looked at yet (attach, dashboard preview, ask). */
   unread?: boolean;
+  /** The current turn edited files (for the automatic diagram at its end). */
+  edited?: boolean;
 }
 
 export interface Row {
