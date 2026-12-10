@@ -53,11 +53,17 @@ describe("clamux MCP server", () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
-      "ask", "clone_session", "create_session", "forget_session", "get_answer", "kill_session", "list_accounts", "list_groups", "list_sessions",
-      "press_keys", "read_screen", "rename_session", "resume_session", "send_prompt", "wait_for_session",
+      "ask", "clone_session", "create_session", "forget_session", "get_answer", "handoff_session", "kill_session", "list_accounts", "list_groups",
+      "list_sessions", "press_keys", "read_screen", "rename_session", "resume_session", "send_prompt", "usage_summary", "wait_for_session",
     ]);
     assert.deepEqual(tools.find((t) => t.name === "ask").inputSchema.required.sort(), ["name", "prompt"]);
     assert.match(client.getInstructions(), /create_session/);
+  });
+
+  test("usage_summary reports the usage even with no history yet", async () => {
+    const r = await call("usage_summary", { days: 7 });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /Where the limit goes|no requests|Today|Last 7 days/i);
   });
 
   test("create_session starts a session that list_sessions reports as idle", async () => {

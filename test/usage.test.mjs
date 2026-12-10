@@ -1,0 +1,362 @@
+// Usage metrics, status line, economy hooks, handoff, context profiles and the dashboard tabs.
+// Everything runs on synthetic transcripts in a temp HOME: no real Claude Code data.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import * as pty from "node-pty";
+import xterm from "@xterm/headless";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const cli = path.join(root, "dist/cli.js");
+const tmp = fs.mkdtempSync(process.platform === "win32" ? path.join(process.env.TEMP, "clx-") : "/tmp/clx-");
+const bin = path.join(tmp, "bin");
+fs.mkdirSync(bin);
+const fake = path.join(root, "test/fake-claude.mjs");
+if (process.platform === "win32") {
+  fs.writeFileSync(path.join(bin, "claude.cmd"), `@"${process.execPath}" "${fake}" %*\r\n`);
+} else {
+  fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+}
+for (const k of ["CLAMUX_NAME", "CLAMUX_ID", "CLAMUX_NOTIFY", "CLAMUX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDECODE"]) delete process.env[k];
+process.env.HOME = tmp;
+process.env.USERPROFILE = tmp;
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+process.env.CLAMUX_CLI = cli;
+process.env.FAKE_WORK_MS = "300";
+
+const { Clamux } = await import("../dist/index.js");
+const U = await import("../dist/usage.js");
+
+const run = (args, opts = {}) =>
+  spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", input: opts.input, env: { ...process.env, ...opts.env } });
+const hook = (name, payload) => {
+  const r = run(["hook"], { input: JSON.stringify(payload), env: { CLAMUX_NAME: name } });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim() ? JSON.parse(r.stdout) : null;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DAY0 = new Date(); DAY0.setHours(0, 0, 0, 0);
+
+// ---------------------------------------------------------------- synthetic transcripts
+
+function writeTranscripts() {
+  let t = Math.max(DAY0.getTime() + 60_000, Date.now() - 40 * 60_000);
+  const ts = () => new Date((t += 60_000)).toISOString();
+  const proj = path.join(tmp, ".claude", "projects", "-work-proj-a");
+  fs.mkdirSync(path.join(proj, "s1", "subagents"), { recursive: true });
+  const L = [];
+  const base = { sessionId: "s1", cwd: "/work/proj-a" };
+  const user = (content) => L.push({ ...base, type: "user", timestamp: ts(), message: { role: "user", content } });
+  // Claude Code writes one line per content block, each repeating the same usage: counted once.
+  const asst = (id, model, usage, content) => {
+    const at = ts();
+    for (const c of content) L.push({ ...base, type: "assistant", timestamp: at, requestId: "r" + id, message: { id: "m" + id, model, role: "assistant", usage, content: [c] } });
+  };
+  user("add refundHistory");
+  asst(1, "claude-opus-5-5", { input_tokens: 10, cache_creation_input_tokens: 50000, cache_read_input_tokens: 0, output_tokens: 200 },
+    [{ type: "thinking", thinking: "" }, { type: "tool_use", id: "tu1", name: "Bash", input: { command: "npm test" } }]);
+  user([{ type: "tool_result", tool_use_id: "tu1", content: "x".repeat(35000) }]);
+  asst(2, "claude-opus-5-5", { input_tokens: 5, cache_creation_input_tokens: 10000, cache_read_input_tokens: 50000, output_tokens: 300 },
+    [{ type: "tool_use", id: "tu2", name: "Read", input: { file_path: "/work/proj-a/a.js" } }]);
+  user([{ type: "tool_result", tool_use_id: "tu2", content: "short" }]);
+  asst(3, "claude-opus-5-5", { input_tokens: 5, cache_creation_input_tokens: 1000, cache_read_input_tokens: 60000, output_tokens: 100 },
+    [{ type: "tool_use", id: "tu3", name: "Read", input: { file_path: "/work/proj-a/a.js" } }]);
+  user([{ type: "tool_result", tool_use_id: "tu3", content: "short" }]);
+  user("now the route");
+  asst(4, "claude-sonnet-5-5", { input_tokens: 5, cache_creation_input_tokens: 2000, cache_read_input_tokens: 61000, output_tokens: 400 },
+    [{ type: "text", text: "done" }]);
+  fs.writeFileSync(path.join(proj, "s1.jsonl"), L.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  const sub = [{ ...base, isSidechain: true, type: "assistant", timestamp: ts(), requestId: "rs1",
+    message: { id: "ms1", model: "claude-haiku-5-5", usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 500 }, content: [{ type: "text", text: "sub" }] } }];
+  fs.writeFileSync(path.join(proj, "s1", "subagents", "agent-1.jsonl"), sub.map((x) => JSON.stringify(x)).join("\n") + "\n");
+}
+
+// Same arithmetic as the price table: $ per million tokens.
+const M = 1e6;
+const opus = (i, cw, cr, o) => (i * 4 + cw * 5 + cr * 0.2 + o * 20) / M;
+const EXPECTED = opus(10, 50000, 0, 200) + opus(5, 10000, 50000, 300) + opus(5, 1000, 60000, 100)
+  + (5 * 2 + 2000 * 2.5 + 61000 * 0.1 + 400 * 10) / M + (1000 * 0.1 + 500 * 0.5) / M;
+
+describe("usage", () => {
+  const cx = new Clamux();
+  after(async () => {
+    for (const s of cx.list().filter((x) => x.live)) await cx.kill(s.name).catch(() => {});
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("prices: current models, the Haiku 5.5 long-prompt rate, cache writes", () => {
+    const tok = (o) => ({ input: 0, cacheWrite: 0, cw1h: 0, cacheRead: 0, output: 0, ...o });
+    assert.equal(U.costOf("claude-opus-5-5", tok({ input: M })), 4);
+    assert.equal(U.costOf("claude-sonnet-5-5", tok({ output: M })), 10);
+    assert.equal(U.costOf("claude-opus-5-5", tok({ cacheWrite: M })), 5);
+    assert.equal(U.costOf("claude-opus-5-5", tok({ cacheWrite: M, cw1h: M })), 8);
+    assert.equal(U.costOf("claude-opus-5-5", tok({ cacheRead: M })), 0.2);
+    assert.ok(U.priceFor("claude-haiku-5-5", 200_000).input > U.priceFor("claude-haiku-5-5", 50_000).input);
+    assert.equal(U.shortModel("claude-opus-5-5"), "opus-5-5");
+  });
+
+  test("stats --json: cost, dedupe, tools, re-reads, big results and subagents", () => {
+    writeTranscripts();
+    const r = run(["stats", "--json"]);
+    assert.equal(r.status, 0, r.stderr);
+    const rep = JSON.parse(r.stdout);
+    assert.ok(Math.abs(rep.total.cost - EXPECTED) < 0.002, `${rep.total.cost} vs ${EXPECTED}`);
+    assert.equal(rep.total.requests, 5); // 4 in the conversation (one written as two lines) + 1 subagent
+    assert.deepEqual(rep.tools.map((t) => [t.name, t.calls]).sort(), [["Bash", 1], ["Read", 2]]);
+    assert.equal(rep.econ.reads, 2);
+    assert.equal(rep.econ.rereads, 1);
+    assert.equal(rep.econ.bigResults, 1);
+    assert.ok(rep.subCost > 0 && rep.subCost < 0.001);
+    assert.equal(rep.byProject[0].name, "proj-a");
+    assert.deepEqual(rep.byModel.map((m) => m.model), ["opus-5-5", "sonnet-5-5", "haiku-5-5"]);
+    const shares = Object.values(rep.econ.shares).reduce((a, b) => a + b, 0);
+    assert.ok(Math.abs(shares - 1) < 0.01, String(shares));
+    // A second scan reads only what was appended (the index is incremental), and the numbers stay the same.
+    const again = JSON.parse(run(["stats", "--json"]).stdout);
+    assert.equal(again.total.requests, 5);
+    // The text report.
+    const text = run(["stats"]).stdout;
+    assert.match(text, /proj-a/);
+    assert.match(text, /Where the limit goes/);
+  });
+
+  test("projectWindow: projects the pace to the reset and says when it runs out", () => {
+    const H = 3600_000, now = Date.now(), resetsAt = now + 2 * H;
+    const pts = [{ t: now - 60 * 60_000, w: { pct: 30, resetsAt } }, { t: now, w: { pct: 60, resetsAt } }];
+    const w = U.projectWindow(pts, 5 * H, now);
+    assert.equal(w.pct, 60);
+    assert.ok(w.projected > 100, String(w.projected));
+    assert.ok(w.fullAt && w.fullAt > now && w.fullAt < resetsAt);
+    const slow = U.projectWindow([{ t: now - 60 * 60_000, w: { pct: 10, resetsAt } }, { t: now, w: { pct: 12, resetsAt } }], 5 * H, now);
+    assert.equal(slow.fullAt, null);
+    assert.equal(U.projectWindow([{ t: now - H, w: { pct: 50, resetsAt: now - 1 } }], 5 * H, now).expired, true);
+  });
+
+  test("simulateHandoff: saves only when the context grows past the threshold", () => {
+    const grow = { sub: false, ctx: [-30, 60, 90, 130, 150, -160, 170, 180, 190, 200] };
+    const hi = U.simulateHandoff([grow], 120_000);
+    assert.ok(hi.handoffs >= 1 && hi.saving > 0, JSON.stringify(hi));
+    assert.equal(U.simulateHandoff([grow], 900_000).handoffs, 0);
+    assert.equal(U.simulateHandoff([{ sub: true, ctx: grow.ctx }], 120_000).handoffs, 0);
+    const e = U.estimateHandoff(150_000, 1500);
+    assert.ok(e.after < e.keep && e.saving > 0.5, JSON.stringify(e));
+  });
+
+  test("status line: two lines with context, limits and the handoff hint; records limits and the live file", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const input = {
+      session_id: "s-demo", model: { id: "claude-opus-5-5", display_name: "Opus 5.5" }, cost: { total_cost_usd: 7.41 },
+      context_window: { context_window_size: 200000, used_percentage: 65, current_usage: { input_tokens: 5, cache_creation_input_tokens: 1000, cache_read_input_tokens: 129000 } },
+      rate_limits: { five_hour: { used_percentage: 40, resets_at: now + 7200 }, seven_day: { used_percentage: 41, resets_at: now + 3 * 86400 } },
+    };
+    const r = run(["statusline"], { input: JSON.stringify(input), env: { CLAMUX_NAME: "demo" } });
+    assert.equal(r.status, 0, r.stderr);
+    // Claude Code draws the status line's colours; compare the text.
+    const plain = r.stdout.replace(/\x1b\[[0-9;]*m/g, ""); // eslint-disable-line no-control-regex
+    const lines = plain.trimEnd().split("\n");
+    assert.ok(lines.length >= 2, r.stdout);
+    assert.match(lines[0], /demo/);
+    assert.match(lines[0], /65%/);
+    assert.match(lines[0], /\$7\.41/);
+    assert.match(lines[0], /5h 40%/);
+    assert.match(lines[0], /week 41%/);
+    assert.match(lines[1], /130k in context: \/clamux:handoff/);
+    const live = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/usage/live/demo.json"), "utf8"));
+    assert.equal(live.ctx, 130005);
+    assert.equal(live.cost, 7.41);
+    const snaps = fs.readFileSync(path.join(tmp, ".clamux/usage/limits/default.jsonl"), "utf8").trim().split("\n");
+    assert.equal(snaps.length, 1);
+    // An unchanged reading a moment later is not written again.
+    run(["statusline"], { input: JSON.stringify(input), env: { CLAMUX_NAME: "demo" } });
+    assert.equal(fs.readFileSync(path.join(tmp, ".clamux/usage/limits/default.jsonl"), "utf8").trim().split("\n").length, 1);
+    // card: the same data as a block for /clamux:status.
+    const card = run(["card"], { env: { CLAMUX_NAME: "demo" } });
+    assert.equal(card.status, 0, card.stderr);
+    assert.match(card.stdout, /5h window/);
+  });
+
+  test("status line: outside clamux it prints nothing of its own", () => {
+    const r = run(["statusline"], { input: "{}" });
+    assert.equal(r.status, 0);
+  });
+
+  test("hook: warns when an unchanged file is read again, and forgets on a new conversation", () => {
+    const f = path.join(tmp, "a.txt");
+    fs.writeFileSync(f, "hello");
+    const read = { hook_event_name: "PreToolUse", session_id: "h1", tool_name: "Read", tool_input: { file_path: f } };
+    assert.equal(hook("rr", read), null);
+    const again = hook("rr", read);
+    assert.match(again.hookSpecificOutput.additionalContext, /has not changed/);
+    // A changed file is a new read.
+    fs.writeFileSync(f, "hello again");
+    const t = new Date(Date.now() + 5000);
+    fs.utimesSync(f, t, t);
+    assert.equal(hook("rr", read), null);
+    hook("rr", { hook_event_name: "SessionStart", session_id: "h2", source: "clear" });
+    assert.equal(hook("rr", read), null);
+    // Turned off in the config.
+    fs.writeFileSync(path.join(tmp, ".clamux/config.json"), JSON.stringify({ economy: { rereadWarn: false } }));
+    assert.equal(hook("rr", read), null);
+  });
+
+  test("hook: cuts long Bash output when turned on and keeps the whole of it in a file", () => {
+    const out = Array.from({ length: 2000 }, (_, i) => `line ${i} ${"y".repeat(20)}`).join("\n");
+    const post = { hook_event_name: "PostToolUse", session_id: "h1", tool_name: "Bash", tool_response: { stdout: out, stderr: "", interrupted: false } };
+    fs.writeFileSync(path.join(tmp, ".clamux/config.json"), JSON.stringify({}));
+    assert.equal(hook("tb", post), null, "off by default");
+    fs.writeFileSync(path.join(tmp, ".clamux/config.json"), JSON.stringify({ economy: { trimBash: true } }));
+    const r = hook("tb", post);
+    const cut = r.hookSpecificOutput.updatedToolOutput;
+    assert.equal(cut.interrupted, false);
+    assert.ok(cut.stdout.length < out.length / 5);
+    assert.match(cut.stdout, /^line 0 /);
+    assert.match(cut.stdout, /line 1999 /);
+    const file = /Full output: (.+?) - grep/.exec(cut.stdout)[1];
+    assert.equal(fs.readFileSync(file, "utf8"), out);
+    const small = { ...post, tool_response: { stdout: "ok\n" } };
+    assert.equal(hook("tb", small), null);
+    fs.writeFileSync(path.join(tmp, ".clamux/config.json"), JSON.stringify({}));
+  });
+
+  test("hook: with automatic diagrams on, a turn that edited files is asked for one before it stops (once)", async () => {
+    await cx.create("dg", { dir: tmp });
+    await cx.waitForIdle("dg", { timeoutMs: 10000 });
+    hook("dg", { hook_event_name: "UserPromptSubmit", session_id: "d1" });
+    hook("dg", { hook_event_name: "PreToolUse", session_id: "d1", tool_name: "Edit" });
+    assert.equal(hook("dg", { hook_event_name: "Stop", session_id: "d1" }), null, "off unless asked");
+    assert.equal(run(["diagram", "auto", "on", "dg"]).status, 0);
+    hook("dg", { hook_event_name: "UserPromptSubmit", session_id: "d1" });
+    hook("dg", { hook_event_name: "PreToolUse", session_id: "d1", tool_name: "Write" });
+    const stop = hook("dg", { hook_event_name: "Stop", session_id: "d1" });
+    assert.equal(stop.decision, "block");
+    assert.match(stop.reason, /docs\/diagrams/);
+    assert.equal(hook("dg", { hook_event_name: "Stop", session_id: "d1", stop_hook_active: true }), null);
+    // A turn that only read files is left alone.
+    hook("dg", { hook_event_name: "UserPromptSubmit", session_id: "d1" });
+    hook("dg", { hook_event_name: "PreToolUse", session_id: "d1", tool_name: "Read" });
+    assert.equal(hook("dg", { hook_event_name: "Stop", session_id: "d1" }), null);
+    assert.equal(run(["diagram", "auto", "off", "dg"]).status, 0);
+    assert.notEqual(run(["diagram", "auto", "on", "nobody"]).status, 0);
+    await cx.kill("dg");
+  });
+
+  test("group effort and context profile reach the claude command line", async () => {
+    fs.writeFileSync(path.join(tmp, ".claude.json"), JSON.stringify({ mcpServers: { alpha: { command: "alpha-mcp" }, beta: { command: "beta-mcp" } } }));
+    const g = run(["group", "set", "lean", "--dir", tmp, "--effort", "low", "--mcp", "alpha", "--disable-plugin", "big@market", "--handoff-at", "90k"]);
+    assert.equal(g.status, 0, g.stderr + g.stdout);
+    const ls = run(["group", "ls"]).stdout;
+    assert.match(ls, /lean/);
+    await cx.create("lean1", { dir: tmp, group: "lean" });
+    await cx.waitForIdle("lean1", { timeoutMs: 10000 });
+    const screen = (await cx.screen("lean1")).replace(/\r?\n/g, "");
+    assert.match(screen, /--effort low/);
+    assert.match(screen, /--strict-mcp-config/);
+    const mcpFile = path.join(tmp, ".clamux/run/settings/lean1.mcp.json");
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(mcpFile, "utf8")).mcpServers), ["alpha"]);
+    const settings = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/run/settings/lean1.settings.json"), "utf8"));
+    assert.deepEqual(settings.enabledPlugins, { "big@market": false });
+    assert.equal(settings.statusLine.type, "command");
+    assert.match(settings.statusLine.command, /statusline/);
+    assert.ok(settings.hooks.Stop);
+    // Bad values are refused.
+    assert.notEqual(run(["group", "set", "lean", "--effort", "huge"]).status, 0);
+    assert.notEqual(run(["group", "set", "lean", "--handoff-at", "5"]).status, 0);
+    await cx.kill("lean1");
+  });
+
+  test("handoff: the session writes the document, /clear starts a new conversation that receives it", async () => {
+    process.env.FAKE_BRACKETED = "1";
+    process.env.FAKE_WORK_MS = "1500"; // long enough to catch the session working
+    try {
+      await cx.create("ho", { dir: tmp });
+      await cx.waitForIdle("ho", { timeoutMs: 10000 });
+      const r = await cx.handoff("ho", { model: "sonnet" });
+      assert.equal(r.generation, 2); // the conversation the session started with is generation 1
+      assert.match(r.document, /## Goal/);
+      // The SessionStart hook of the new conversation answered with the document.
+      const out = JSON.parse(fs.readFileSync(path.join(tmp, "clear-ho.json"), "utf8"));
+      const ctx = out.hookSpecificOutput.additionalContext;
+      assert.match(ctx, /\[clamux handoff\]/);
+      assert.match(ctx, /finish the fake task/);
+      assert.equal(fs.existsSync(path.join(tmp, ".clamux/handoff/ho/pending.json")), false);
+      const hist = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/handoff/ho/history.json"), "utf8"));
+      assert.equal(hist.length, 1);
+      assert.equal(hist[0].sessionId, "fake-1");
+      await sleep(500);
+      assert.match(await cx.screen("ho"), /model set to sonnet/);
+      // The saved record follows the new conversation, so a resume continues it.
+      const saved = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/saved/ho.json"), "utf8"));
+      assert.match(saved.sessionId, /^fake-clear-/);
+      assert.equal(saved.generation, 2);
+      // Not while it works.
+      await cx.send("ho", "keep busy");
+      for (let i = 0; i < 50 && cx.list().find((x) => x.name === "ho")?.state !== "working"; i++) await sleep(100);
+      await assert.rejects(cx.handoff("ho"), /working|idle/);
+      await cx.waitForIdle("ho", { timeoutMs: 10000 });
+    } finally {
+      delete process.env.FAKE_BRACKETED;
+      process.env.FAKE_WORK_MS = "300";
+    }
+  });
+
+  test("dashboard: Tab switches to metrics and economy without breaking the layout", async () => {
+    const cols = 160, rows = 46;
+    const term = new xterm.Terminal({ cols, rows, allowProposedApi: true });
+    const p = pty.spawn(process.execPath, [cli], { cols, rows, cwd: tmp, env: { ...process.env, TERM: "xterm-256color" }, name: "xterm-256color" });
+    p.onData((d) => term.write(d));
+    const screen = () => {
+      const b = term.buffer.active, out = [];
+      for (let i = 0; i < b.length; i++) out.push(b.getLine(i)?.translateToString(true) ?? "");
+      return out.slice(-rows);
+    };
+    const until = async (re, ms = 8000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { if (re.test(screen().join("\n"))) return; await sleep(100); }
+      assert.fail(`screen never matched ${re}:\n${screen().join("\n")}`);
+    };
+    try {
+      await until(/sessions/);
+      p.write("\t");
+      await until(/Cost per day/);
+      let s = screen();
+      assert.ok(s.every((l) => [...l].length <= cols), "a line wider than the terminal");
+      assert.match(s.join("\n"), /Limits · default/);
+      assert.match(s.join("\n"), /proj-a/);
+      // Boxes are closed: every ╭ line has a matching ╰ further down at the same column.
+      const opens = s.flatMap((l, i) => [...l].map((c, j) => (c === "╭" ? [i, j] : null)).filter(Boolean));
+      for (const [i, j] of opens) assert.ok(s.slice(i + 1).some((l) => [...l][j] === "╰" || [...l][j] === "│"), `box at ${i}:${j}`);
+      p.write("\x1b[C"); // → 7 days
+      await until(/Last 7 days/);
+      p.write("\t");
+      await until(/Optimizations/);
+      s = screen();
+      assert.match(s.join("\n"), /Where the limit goes/);
+      // Toggle the first optimization (handoff policy) and see it saved.
+      p.write(" ");
+      const cfg = () => { try { return JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/config.json"), "utf8")); } catch { return {}; } };
+      for (let i = 0; i < 50 && cfg().handoff?.mode !== "auto"; i++) await sleep(100);
+      assert.equal(cfg().handoff?.mode, "auto");
+      await until(/▸ \[✓\] Handoff when a turn ends above 120k tokens\s+automatic/);
+      p.write("\t");
+      await until(/No sessions|nothing selected|ho/);
+    } finally {
+      // Quit with q and let it exit by itself (killing a ConPTY that is already closing throws in node-pty's agent).
+      const exited = new Promise((r) => p.onExit(r));
+      p.write("q");
+      const ok = await Promise.race([exited.then(() => true), sleep(3000).then(() => false)]);
+      if (!ok) p.kill();
+      // On Windows node-pty keeps the ConPTY's pipes open after the program exits, which would keep this file
+      // (and the suite) from ending (its conout worker); nothing is read from them any more.
+      if (process.platform === "win32") {
+        const ag = p._agent;
+        ag?._conoutSocketWorker?._worker?.unref();
+        ag?._inSocket?.unref();
+        ag?._outSocket?.unref();
+      }
+      term.dispose();
+    }
+  });
+});
