@@ -1,0 +1,9 @@
+{
+  "name": "clamux",
+  "version": "0.10.1",
+  "description": "clamux inside Claude Code: /clamux:status, /clamux:stats, /clamux:diagram, /clamux:handoff",
+  "author": {
+    "name": "renatex314"
+  },
+  "homepage": "https://github.com/renatex314/clamux"
+}
