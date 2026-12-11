@@ -140,10 +140,10 @@ async function answer(name: string, event: string | undefined, p: Payload, befor
 
 export const DIAGRAM_REASON = [
   "[clamux diagram] Before finishing: draw what this turn changed, as /clamux:diagram describes.",
-  "A text diagram of at most 78 columns, 30 lines and 8 boxes, top to bottom with labelled arrows; each box only a",
-  "number, a name and at most four words (heavy borders ┏━┓ for new, dashed ┌╌╌┐ for changed, light ┌─┐ for existing),",
-  "the details as a numbered list under it, never inside the boxes; one line on the main decision; and save it with a",
-  "Mermaid version to docs/diagrams/<date>-<topic>.md.",
+  "A text diagram of at most 78 columns, 45 lines and 10 boxes, top to bottom with labelled arrows; each box a header",
+  "\"[n] name\", a divider line and up to 5 body lines, one fact per line starting with \"- \", nothing beside the boxes",
+  "(heavy borders ┏━┓ for new, dashed ┌╌╌┐ for changed, light ┌─┐ for existing; every line of a box the same width);",
+  "one line on the main decision; and save it with a Mermaid version to docs/diagrams/<date>-<topic>.md.",
   "Keep it short. Then stop.",
 ].join(" ");
 
