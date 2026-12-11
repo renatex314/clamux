@@ -91,8 +91,14 @@ async function answer(name: string, event: string | undefined, p: Payload, befor
       // A handoff in progress: the new conversation gets the document. Checked cheaply before loading anything.
       if (p.source === "clear" && fs.existsSync(path.join(HANDOFF_DIR, name, "pending.json"))) {
         const { consumePending } = await import("./handoff.js");
-        const ctx = consumePending(name, p.session_id ?? null);
-        if (ctx) return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: ctx } };
+        const h = consumePending(name, p.session_id ?? null);
+        if (h) {
+          return {
+            // Shown to the user: the document itself is context they do not see.
+            systemMessage: `clamux handoff: this conversation continues '${name}' from ${h.doc} (generation ${h.gen}); the previous one is kept.`,
+            hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: h.context },
+          };
+        }
       }
       return null;
     }
