@@ -306,6 +306,17 @@ describe("usage", () => {
     }
   });
 
+  test("profile: .mcp.json of the directory and its parents, the closest one winning", () => {
+    const top = path.join(tmp, "mcp-top");
+    const repo = path.join(top, "repos", "app");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(path.join(top, ".mcp.json"), JSON.stringify({ mcpServers: { shared: { command: "top" }, both: { command: "top" } } }));
+    fs.writeFileSync(path.join(repo, ".mcp.json"), JSON.stringify({ mcpServers: { both: { command: "repo" } } }));
+    const found = Object.fromEntries(U.mcpServers(path.join(tmp, "no-config"), repo).map((s) => [s.name, s]));
+    assert.equal(found.shared?.scope, "project");
+    assert.equal(found.both?.config.command, "repo");
+  });
+
   test("diagram viewer: text diagrams, legend and decision without the Mermaid copy, scrolled both ways", () => {
     const wide = "┌" + "─".repeat(118) + "┐";
     const text = ["# Title", "", "## Diagram (text)", "", "```text", "FLOW", wide, ...Array.from({ length: 30 }, (_, i) => `row ${i}`), "```", "",

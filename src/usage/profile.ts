@@ -42,9 +42,13 @@ export function mcpServers(configDir: string, cwd?: string): McpEntry[] {
     const projects = asServers(state?.projects);
     const local = asServers((projects[path.resolve(cwd)] ?? projects[path.resolve(cwd).replace(/\\/g, "/")])?.mcpServers);
     for (const [name, config] of Object.entries(local)) out.set(name, { name, scope: "local", config });
-    const project = readJson(path.join(cwd, ".mcp.json"));
-    for (const [name, config] of Object.entries(asServers(project?.mcpServers))) {
-      if (!out.has(name)) out.set(name, { name, scope: "project", config });
+    // Like Claude Code, read the .mcp.json of the directory and of each parent; the closest one wins.
+    for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+      const project = readJson(path.join(dir, ".mcp.json"));
+      for (const [name, config] of Object.entries(asServers(project?.mcpServers))) {
+        if (!out.has(name)) out.set(name, { name, scope: "project", config });
+      }
+      if (path.dirname(dir) === dir) break;
     }
   }
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
