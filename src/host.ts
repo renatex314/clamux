@@ -5,14 +5,15 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { childEnv } from "./env.js";
 import { RUN_DIR, configFile, endpointFor, errorFile, idFile, registryFile, screenFile, selfPath } from "./paths.js";
-import { handoffPolicyFor } from "./policy.js";
+import { handoffRunning } from "./handoff.js";
+import { grewSinceStart, handoffPolicyFor } from "./policy.js";
 import { readSaved } from "./saved.js";
 import { readLive } from "./usage/limits.js";
 import { readMessages, send, type Msg } from "./ipc.js";
 import { removeRunFiles, writeRegistry } from "./registry.js";
 import type { Agent } from "./saved.js";
 import { notify } from "./notify.js";
-import { readStatus, writeStatus } from "./status.js";
+import { readStatus, writeStatus, type Status } from "./status.js";
 
 export interface HostConfig {
   cwd: string;
@@ -391,7 +392,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
       const endedTurn = st.state === "idle" && prev === "working";
       const idleLong = idleFor > IDLE_HANDOFF_S && (st.since ?? 0) !== triedFor;
       if (!endedTurn && !idleLong) return;
-      if (!wantsAutoHandoff(name, endedTurn)) return;
+      if (!wantsAutoHandoff(name, endedTurn, st)) return;
       triedFor = st.since ?? 0;
       try {
         spawn(process.execPath, [selfPath(), "handoff", name, "--auto"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
@@ -409,14 +410,19 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
 /** The prompt cache lives 5 minutes: after that the next request writes the whole context again. */
 const IDLE_HANDOFF_S = 5 * 60 + 30;
 
-/** Whether the session's group asks for an automatic handoff now (cheap: reads two small files). */
-function wantsAutoHandoff(name: string, endedTurn: boolean): boolean {
+/** Whether the session's group asks for an automatic handoff now (cheap: small files and the transcript's head). */
+function wantsAutoHandoff(name: string, endedTurn: boolean, st: Status): boolean {
   const h = handoffPolicyFor(readSaved(name)?.group);
   if (h.mode === "off" || (h.mode !== "auto" && !h.idle)) return false;
-  const ctx = readLive(name)?.ctx ?? 0;
+  // A handoff under way: the turn that writes its document ends with the old context.
+  if (handoffRunning(name)) return false;
+  const live = readLive(name);
+  // A reading of another conversation (the one before a /clear) says nothing about this one.
+  if (!live || (live.sessionId && st.session_id && live.sessionId !== st.session_id)) return false;
+  const ctx = live.ctx;
   const at = h.at;
-  if (endedTurn) return h.mode === "auto" && ctx >= at;
-  return h.idle === true && ctx >= at / 2;
+  const due = endedTurn ? h.mode === "auto" && ctx >= at : h.idle === true && ctx >= at / 2;
+  return due && grewSinceStart(ctx, at, st.transcript_path ?? live.transcriptPath);
 }
 
 /** Entry point of `clamux host <name>`: any failure is written where `createSession` will find it. */

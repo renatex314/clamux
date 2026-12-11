@@ -8,7 +8,7 @@ import { selfPath } from "../paths.js";
 import { liveSessions } from "../registry.js";
 import { readSaved, updateSaved } from "../saved.js";
 import { readGroups } from "../groups.js";
-import { handoffPolicyFor } from "../policy.js";
+import { grewSinceStart, handoffPolicyFor } from "../policy.js";
 import { readStatus, snapshot } from "../status.js";
 import { fmtTok, painter } from "./format.js";
 import { limitStatus, readLive } from "./limits.js";
@@ -152,14 +152,16 @@ export async function runHandoff(args: string[]): Promise<void> {
     await new Promise((r) => setTimeout(r, 1500));
     while (Date.now() < deadline && readStatus(name)?.state !== "idle") await new Promise((r) => setTimeout(r, 500));
   }
-  const { estimateHandoff, finishHandoff, prepareHandoff } = await import("../handoff.js");
+  const { endHandoff, estimateHandoff, finishHandoff, handoffRunning, prepareHandoff } = await import("../handoff.js");
   const saved = readSaved(name);
   const policy = handoffPolicyFor(saved?.group);
   if (values.auto) {
-    // Started by the session host: only when the policy asks for it and the context is still large.
+    // Started by the session host: only when the policy asks for it, no handoff is under way, and the conversation
+    // is still large and grew since it started.
     const live = readLive(name);
     if (policy.mode === "off" || (policy.mode !== "auto" && !policy.idle)) return;
-    if (!live || live.ctx < policy.at / 2) return;
+    if (handoffRunning(name) || !live || live.ctx < policy.at / 2) return;
+    if (!grewSinceStart(live.ctx, policy.at, readStatus(name)?.transcript_path ?? live.transcriptPath)) return;
   }
   const live = readLive(name);
   if (live && !values.auto) {
@@ -172,6 +174,7 @@ export async function runHandoff(args: string[]): Promise<void> {
   if (!values.yes && !values.auto) {
     console.log("\n" + prep.doc.trim() + "\n");
     if (!(await confirm(`clear the conversation and continue from this document (${prep.file})? [y/N] `))) {
+      endHandoff(name);
       return void console.log(`not done; the document stays at ${prep.file}`);
     }
   }

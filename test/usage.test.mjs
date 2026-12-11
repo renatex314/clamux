@@ -360,6 +360,47 @@ describe("usage", () => {
     }
   });
 
+  test("auto handoff: never while one is under way, nor for a conversation that only carries what a new one starts with", async () => {
+    const mark = path.join(tmp, ".clamux/handoff/ho/running");
+    assert.equal(fs.existsSync(mark), false, "a finished handoff leaves no mark");
+    fs.writeFileSync(mark, "1");
+    await assert.rejects(cx.handoff("ho"), /under way/);
+    fs.rmSync(mark);
+
+    const st = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/status/ho.json"), "utf8"));
+    const tr = path.join(tmp, "ho-transcript.jsonl");
+    const startsAt = (ctx) => fs.writeFileSync(tr, [
+      { type: "user", message: { role: "user", content: "go" } },
+      { type: "assistant", isSidechain: true, message: { usage: { input_tokens: 5 } } },
+      { type: "assistant", message: { usage: { input_tokens: 4, cache_creation_input_tokens: ctx - 4, cache_read_input_tokens: 0 } } },
+    ].map((o) => JSON.stringify(o)).join("\n") + "\n");
+    hook("ho", { hook_event_name: "Stop", session_id: st.session_id, transcript_path: tr });
+    fs.mkdirSync(path.join(tmp, ".clamux/usage/live"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, ".clamux/usage/live/ho.json"), JSON.stringify({
+      t: Date.now(), name: "ho", account: "default", model: "sonnet-5-5", ctx: 70_000, ctxSize: 200_000, ctxPct: 35, cost: 0,
+      sessionId: null, transcriptPath: tr, group: null,
+    }));
+    const cfgFile = path.join(tmp, ".clamux/config.json");
+    const before = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, "utf8") : null;
+    fs.writeFileSync(cfgFile, JSON.stringify({ handoff: { idle: true } }));
+    try {
+      // 70k in context, 62k of it there from the first reply: a new conversation would start about as large.
+      startsAt(62_000);
+      let r = run(["handoff", "ho", "--auto"]);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "", "nothing to gain: no handoff");
+      // 70k after starting at 20k: worth it.
+      startsAt(20_000);
+      r = run(["handoff", "ho", "--auto"]);
+      assert.equal(r.status, 0, r.stderr + r.stdout);
+      assert.match(r.stdout, /handoff done/);
+      assert.equal(fs.existsSync(mark), false);
+    } finally {
+      if (before === null) fs.rmSync(cfgFile, { force: true });
+      else fs.writeFileSync(cfgFile, before);
+    }
+  });
+
   test("profile: .mcp.json of the directory and its parents, the closest one winning", () => {
     const top = path.join(tmp, "mcp-top");
     const repo = path.join(top, "repos", "app");
