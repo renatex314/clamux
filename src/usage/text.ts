@@ -82,7 +82,7 @@ export function renderEconSummary(r: Report, paint: Paint): string[] {
     `  model output     ${fmtPct(s.out * 100).padStart(4)}  ${paint.dim("text, tool arguments and thinking")}`,
   ];
   const h = e.handoff.find((x) => x.threshold === 120_000);
-  if (h && h.handoffs > 0) lines.push(paint.dim(`  a handoff above 120k tokens would have saved ~${fmtPct(h.saving * 100)} (${h.handoffs} handoffs) · clamux stats --econ for more`));
+  if (h && h.handoffs > 0) lines.push(paint.dim(`  a handoff above 120k tokens would have saved ~${fmtPct(h.saving * 100)} (${h.handoffs} handoffs) · economy tab in the clamux dashboard`));
   return lines;
 }
 
