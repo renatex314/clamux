@@ -21,6 +21,19 @@ export interface Status {
   unread?: boolean;
   /** The current turn edited files (for the automatic diagram at its end). */
   edited?: boolean;
+  /** Background tasks (run_in_background shells and agents, monitors) that have not reported back yet. */
+  bg?: BackgroundTask[];
+}
+
+export interface BackgroundTask {
+  /** The tool_use id that started it; Claude Code repeats it in the task's completion notification. */
+  id: string | null;
+  /** The task id Claude Code gave it (backgroundTaskId, agentId...). */
+  task: string | null;
+  /** When it started (seconds). */
+  at: number;
+  /** Size of the transcript then: its completion notification can only come after this point. */
+  off: number;
 }
 
 export interface Row {
@@ -116,7 +129,8 @@ export function describe(name: string, live: Set<string>, delegations = readDele
   let detail = st.tool ?? "";
   let ageS = now - (st.since ?? now);
   if (state === "waiting") detail = (st.message ?? "").slice(0, 50);
-  if (state === "working" && st.updated && now - st.updated > STALE_AFTER_S) {
+  // Waiting on a background task sends no events for as long as the task runs: that is not a stale status.
+  if (state === "working" && st.updated && now - st.updated > STALE_AFTER_S && !st.bg?.length) {
     state = "stale?";
     detail = `no event for ${fmtAge(now - st.updated)}`;
   }

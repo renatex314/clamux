@@ -4,7 +4,7 @@ import { readConfig } from "./config.js";
 import { selfName } from "./identity.js";
 import { HANDOFF_DIR, USAGE_DIR } from "./paths.js";
 import { readSaved, updateSaved } from "./saved.js";
-import { readStatus, writeStatus, type HookState, type Status } from "./status.js";
+import { readStatus, writeStatus, type BackgroundTask, type HookState, type Status } from "./status.js";
 
 interface Payload {
   // Claude Code fields (snake_case)
@@ -12,6 +12,7 @@ interface Payload {
   session_id?: string;
   cwd?: string;
   tool_name?: string;
+  tool_use_id?: string;
   tool_input?: Record<string, unknown>;
   tool_response?: unknown;
   message?: string;
@@ -51,18 +52,33 @@ export async function runHook(eventArg?: string): Promise<void> {
 
     switch (event) {
       // In agy, SessionStart fires when the first prompt creates the conversation (right before PreInvocation).
-      case "SessionStart": fields = { state: isAgy ? "working" : "idle", tool: null }; break;
+      case "SessionStart": fields = { state: isAgy ? "working" : "idle", tool: null, bg: [] }; break;
       case "UserPromptSubmit":
       case "PreInvocation": fields = { state: "working", tool: null, unread: false, edited: false }; break;
       case "PreToolUse": fields = { state: "working", tool: toolName, ...(toolName && EDIT_TOOLS.has(toolName) ? { edited: true } : {}) }; break;
-      case "PostToolUse": fields = { state: "working", tool: isAgy ? toolName : null }; break;
+      case "PostToolUse": {
+        fields = { state: "working", tool: isAgy ? toolName : null };
+        if (isAgy) break;
+        const started = backgroundTask(p, transcriptPath);
+        if (started) fields.bg = [...(cur?.bg ?? []), started];
+        else if (toolName === "TaskStop" && cur?.bg?.length) fields.bg = withoutStopped(cur.bg, p.tool_input ?? {});
+        break;
+      }
       case "Notification":
         // Claude also pings after sitting idle; that is not "needs attention".
         if (cur?.state === "idle" || p.notification_type === "idle_prompt") return;
         fields = { state: "waiting", tool: null, message: p.message ?? null };
         break;
-      case "Stop": fields = { state: "idle", tool: null, unread: true }; break;
-      case "SessionEnd": fields = { state: "ended", tool: null }; break;
+      case "Stop": {
+        // A turn that left background tasks running is not done: Claude Code starts a new turn when each one
+        // reports back. Until then the session counts as working (for wait/ask, handoff and notifications).
+        const bg = cur?.bg?.length ? stillRunning(cur.bg, transcriptPath) : [];
+        fields = bg.length
+          ? { state: "working", tool: `background (${bg.length})`, unread: true, bg }
+          : { state: "idle", tool: null, unread: true, bg: [] };
+        break;
+      }
+      case "SessionEnd": fields = { state: "ended", tool: null, bg: [] }; break;
       default:
         if (isAgy || p.conversationId) process.stdout.write("{}\n");
         return;
@@ -129,6 +145,85 @@ export const DIAGRAM_REASON = [
   "one line on the main decision, and save it with a Mermaid version to docs/diagrams/<date>-<topic>.md.",
   "Keep it short. Then stop.",
 ].join(" ");
+
+// ---------- background tasks ----------
+
+/** A day: past that a task that never reported back is forgotten, so a lost notification cannot pin "working". */
+const BG_MAX_AGE_S = 24 * 3600;
+/** At most this much of the transcript is scanned for completion notifications. */
+const BG_SCAN_BYTES = 32 * 1024 * 1024;
+
+/** The background task a tool call just started, if it started one. */
+function backgroundTask(p: Payload, transcriptPath: string | null): BackgroundTask | null {
+  const input = p.tool_input ?? {};
+  if (input.run_in_background !== true && p.tool_name !== "Monitor") return null;
+  const id = typeof p.tool_use_id === "string" && p.tool_use_id ? p.tool_use_id : null;
+  const task = taskIdOf(p.tool_response);
+  if (!id && !task) return null;
+  return { id, task, at: Date.now() / 1000, off: fileSize(transcriptPath) };
+}
+
+/** The task id in a tool's response: a field (Bash, PowerShell, Agent...) or the "with ID: x" of its text. */
+function taskIdOf(resp: unknown): string | null {
+  let text = "";
+  try {
+    text = typeof resp === "string" ? resp : JSON.stringify(resp ?? "");
+  } catch {
+    return null;
+  }
+  const m = /"(?:backgroundTaskId|taskId|task_id|agentId|shellId|monitorId)"\s*:\s*"([^"]+)"/.exec(text) ?? /\bwith ID:? ([A-Za-z0-9_-]+)/.exec(text);
+  return m?.[1] ?? null;
+}
+
+/** The tasks left after a TaskStop call (its input names the task; the notification may never come). */
+function withoutStopped(bg: BackgroundTask[], input: Record<string, unknown>): BackgroundTask[] {
+  const ids = new Set(Object.values(input).filter((v): v is string => typeof v === "string"));
+  return bg.filter((t) => !(t.task && ids.has(t.task)) && !(t.id && ids.has(t.id)));
+}
+
+/** The tasks that have not reported back: no completion notification for them in the transcript yet. */
+function stillRunning(bg: BackgroundTask[], transcriptPath: string | null): BackgroundTask[] {
+  const now = Date.now() / 1000;
+  const live = bg.filter((t) => now - t.at < BG_MAX_AGE_S);
+  // Without the transcript nothing can be checked: let the session be idle rather than stuck in "working".
+  if (!live.length || !transcriptPath) return [];
+  let text = "";
+  try {
+    const size = fs.statSync(transcriptPath).size;
+    const from = Math.max(Math.min(...live.map((t) => t.off)), size - BG_SCAN_BYTES, 0);
+    const buf = Buffer.alloc(size - from);
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      fs.readSync(fd, buf, 0, buf.length, from);
+    } finally {
+      fs.closeSync(fd);
+    }
+    text = buf.toString("utf8");
+  } catch {
+    return [];
+  }
+  const done = new Set<string>();
+  for (const m of text.matchAll(/<task-notification>(.*?)<\/task-notification>/g)) {
+    const body = m[1] ?? "";
+    const status = /<status>([^<]*)<\/status>/.exec(body)?.[1];
+    // Progress events (a monitor's output, a running status) do not end the task.
+    if (!status || status === "running") continue;
+    for (const tag of ["task-id", "tool-use-id"]) {
+      const v = new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(body)?.[1];
+      if (v) done.add(v);
+    }
+  }
+  return live.filter((t) => !(t.id && done.has(t.id)) && !(t.task && done.has(t.task)));
+}
+
+function fileSize(file: string | null): number {
+  if (!file) return 0;
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
 
 // ---------- re-read warnings ----------
 
