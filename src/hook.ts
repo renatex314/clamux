@@ -4,7 +4,7 @@ import { readConfig } from "./config.js";
 import { selfName } from "./identity.js";
 import { HANDOFF_DIR, USAGE_DIR } from "./paths.js";
 import { readSaved, updateSaved } from "./saved.js";
-import { readStatus, writeStatus, type BackgroundTask, type HookState, type Status } from "./status.js";
+import { activeJobs, JOB_PROMPT_MAX, readStatus, writeStatus, type BackgroundTask, type HookState, type ScheduledJob, type Status } from "./status.js";
 
 interface Payload {
   // Claude Code fields (snake_case)
@@ -20,6 +20,8 @@ interface Payload {
   transcript_path?: string;
   /** SessionStart: startup, resume, clear, compact. */
   source?: string;
+  /** SessionEnd: clear, logout, prompt_input_exit, other... */
+  reason?: string;
   /** Stop: set when this stop comes from a hook that already made Claude continue. */
   stop_hook_active?: boolean;
   // Antigravity CLI (agy) fields (camelCase)
@@ -52,7 +54,11 @@ export async function runHook(eventArg?: string): Promise<void> {
 
     switch (event) {
       // In agy, SessionStart fires when the first prompt creates the conversation (right before PreInvocation).
-      case "SessionStart": fields = { state: isAgy ? "working" : "idle", tool: null, bg: [] }; break;
+      case "SessionStart":
+        fields = { state: isAgy ? "working" : "idle", tool: null, bg: [] };
+        // Scheduled jobs belong to the process: a new one (startup) has none; /clear, /compact and a resume keep them.
+        if (p.source === "startup") fields.jobs = [];
+        break;
       case "UserPromptSubmit":
       case "PreInvocation": fields = { state: "working", tool: null, unread: false, edited: false }; break;
       case "PreToolUse": fields = { state: "working", tool: toolName, ...(toolName && EDIT_TOOLS.has(toolName) ? { edited: true } : {}) }; break;
@@ -62,6 +68,8 @@ export async function runHook(eventArg?: string): Promise<void> {
         const started = backgroundTask(p, transcriptPath);
         if (started) fields.bg = [...(cur?.bg ?? []), started];
         else if (toolName === "TaskStop" && cur?.bg?.length) fields.bg = withoutStopped(cur.bg, p.tool_input ?? {});
+        const jobs = scheduledJobs(toolName, p, cur?.jobs);
+        if (jobs) fields.jobs = jobs;
         break;
       }
       case "Notification":
@@ -78,7 +86,11 @@ export async function runHook(eventArg?: string): Promise<void> {
           : { state: "idle", tool: null, unread: true, bg: [] };
         break;
       }
-      case "SessionEnd": fields = { state: "ended", tool: null, bg: [] }; break;
+      case "SessionEnd":
+        fields = { state: "ended", tool: null, bg: [] };
+        // /clear ends the conversation, not the process: its scheduled jobs go on.
+        if (p.reason !== "clear") fields.jobs = [];
+        break;
       default:
         if (isAgy || p.conversationId) process.stdout.write("{}\n");
         return;
@@ -224,6 +236,41 @@ function fileSize(file: string | null): number {
   } catch {
     return 0;
   }
+}
+
+// ---------- scheduled jobs ----------
+
+/** The session's scheduled jobs after this tool call, or null when the call does not change them. */
+function scheduledJobs(tool: string | null, p: Payload, cur: ScheduledJob[] | undefined): ScheduledJob[] | null {
+  const input = p.tool_input ?? {};
+  const now = Date.now() / 1000;
+  const jobs = activeJobs(cur, now);
+  const prompt = typeof input.prompt === "string" ? input.prompt.slice(0, JOB_PROMPT_MAX) : "";
+  if (tool === "CronCreate") {
+    let text = "";
+    try {
+      text = typeof p.tool_response === "string" ? p.tool_response : JSON.stringify(p.tool_response ?? "");
+    } catch {
+      // no id then
+    }
+    // "Scheduled recurring job 23142c27 (Every minute). Next run: ..." (Claude Code 2.1)
+    const id = /"(?:id|jobId|job_id)"\s*:\s*"([^"]+)"/.exec(text)?.[1] ?? /\bjob ([0-9A-Za-z_-]{4,})\b/.exec(text)?.[1] ?? null;
+    const recurring = typeof input.recurring === "boolean" ? input.recurring : !/one-?(shot|time)/i.test(text);
+    const schedule = typeof input.cron === "string" ? input.cron : "";
+    return [...jobs, { kind: "cron", id, schedule, recurring, prompt, at: now }];
+  }
+  if (tool === "CronDelete") {
+    const ids = new Set(Object.values(input).filter((v): v is string => typeof v === "string"));
+    return jobs.filter((j) => !(j.id && ids.has(j.id)));
+  }
+  if (tool === "ScheduleWakeup") {
+    // A /loop keeps one wakeup pending: each one replaces the last; stop ends the loop.
+    const rest = jobs.filter((j) => j.kind !== "wakeup");
+    if (input.stop === true) return rest;
+    const delay = typeof input.delaySeconds === "number" ? input.delaySeconds : 0;
+    return [...rest, { kind: "wakeup", id: null, schedule: `in ${delay}s`, recurring: false, prompt, at: now, due: now + delay }];
+  }
+  return null;
 }
 
 // ---------- re-read warnings ----------

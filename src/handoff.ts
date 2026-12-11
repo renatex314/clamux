@@ -4,7 +4,7 @@ import { HANDOFF_DIR } from "./paths.js";
 import { liveSessions } from "./registry.js";
 import { readSaved, updateSaved } from "./saved.js";
 import { fail, sendPrompt, type Result } from "./sessions.js";
-import { describe, readStatus } from "./status.js";
+import { activeJobs, describe, describeJobs, readStatus } from "./status.js";
 import { readLive } from "./usage/limits.js";
 
 /**
@@ -68,13 +68,16 @@ function atomicWrite(file: string, text: string): void {
 }
 
 /** What the new conversation is told, around the document. */
-export function handoffContext(name: string, gen: number, doc: string): string {
+export function handoffContext(name: string, gen: number, doc: string, jobs = ""): string {
   return [
     `[clamux handoff] This conversation continues clamux session '${name}' (generation ${gen}).`,
     "The previous conversation was cleared to keep requests light; it wrote this handoff document for you.",
     "Treat it as what you already know. Re-read files only when you need their exact current content.",
     "",
     doc.trim(),
+    ...(jobs
+      ? ["", "# Scheduled jobs still running in this session (they fire into this conversation; CronList / CronDelete manage them)", jobs]
+      : []),
   ].join("\n");
 }
 
@@ -95,7 +98,8 @@ export function handoffPrompt(file: string): string {
     `Write it to ${file} (create the file, replace it if it exists), then reply only "ok". Do nothing else.`,
     "Sections, short and concrete: ## Goal; ## Decisions (with the reason for each); ## Files (paths touched and",
     "their role); ## State (what works, test results, anything not committed); ## Next (next steps, in order);",
-    "## Notes (commands, gotchas, the user's preferences, anything the next conversation must know).",
+    "## Notes (commands, gotchas, the user's preferences, anything the next conversation must know; and any job",
+    "scheduled with CronCreate or /loop: its id, schedule and what it is for, since it keeps firing in the new conversation).",
     "At most 1500 words. Paths absolute. No code beyond what the next steps need.",
   ].join(" ");
 }
@@ -207,7 +211,8 @@ export function consumePending(name: string, newSessionId: string | null): { con
     hist.push({ gen: p.gen - 1, doc: p.doc, sessionId: p.from, transcriptPath: saved?.transcriptPath ?? null, at: p.at, ctx: readLive(name)?.ctx ?? 0 });
     atomicWrite(historyFile(name), JSON.stringify(hist, null, 2));
     updateSaved(name, { generation: p.gen, ...(newSessionId ? { sessionId: newSessionId } : {}) });
-    return { context: handoffContext(name, p.gen, doc), doc: p.doc, gen: p.gen };
+    const jobs = activeJobs(readStatus(name)?.jobs);
+    return { context: handoffContext(name, p.gen, doc, describeJobs(jobs)), doc: p.doc, gen: p.gen };
   } catch {
     return null;
   }
