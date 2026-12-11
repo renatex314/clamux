@@ -5,6 +5,24 @@ import TextInput from "ink-text-input";
 import { fmtAge, markSeen, snapshot, type DisplayState, type Row } from "./status.js";
 import { attachSession, createPrefixFilter } from "./attach.js";
 import { DirPicker } from "./dirpicker.js";
+import fs from "node:fs";
+import path from "node:path";
+import { readConfig, writeConfig } from "./config.js";
+import { USAGE_DIR } from "./paths.js";
+import { handoffPolicyFor } from "./policy.js";
+import { defaultClaudeDir } from "./accounts.js";
+import { fmtLeft, fmtPct, fmtTok, fmtUsd } from "./usage/format.js";
+import { limitAccounts, limitStatus, type Live } from "./usage/limits.js";
+import { Lines, type Line } from "./usage/lines.js";
+import { buildReport, type Report } from "./usage/report.js";
+import { dayKey } from "./usage/scan.js";
+import { saveSummary } from "./usage/commands.js";
+import { readSummary } from "./usage/statusline.js";
+import { installedPlugins, mcpServers, measureProfile, readMeasure, saveMeasure, type Measured } from "./usage/profile.js";
+import { endHandoff, estimateHandoff, finishHandoff, prepareHandoff } from "./handoff.js";
+import {
+  PERIODS, TABS, diagramLines, economyLines, handoffLines, metricsLines, optimizations, profileLines, tabBar, type ProfileItem, type Tab,
+} from "./usage/views.js";
 import {
   capturePane, cleanStale, createSession, forgetSession, killSession, liveSessions, moveSession, cloneSession, openInput, pasteInto, readAccounts, renameSession, readFolded,
   readGroups, removeGroup, writeFolded, resumeSession, sendPrompt, setGroup, validName, type Agent, type Group,
@@ -31,7 +49,10 @@ type Mode =
   | { kind: "send"; name: string }
   | { kind: "rename"; name: string }
   | { kind: "clone"; name: string }
-  | { kind: "confirm"; question: string; run: () => void | Promise<void> };
+  | { kind: "confirm"; question: string; run: () => void | Promise<void> }
+  | { kind: "handoff"; name: string; phase: "ask" | "writing" | "review" | "clearing"; doc: string | null; model: string | null; switchTo: string | null }
+  | { kind: "profile"; group: string; items: ProfileItem[]; sel: number; measuring: boolean }
+  | { kind: "diagram"; name: string; files: string[]; idx: number; top: number; left: number; full: boolean };
 
 interface Action { attach: string }
 
@@ -70,8 +91,75 @@ function useSize() {
   return size;
 }
 
+/** What the status line last recorded for each session (context, cost, model). */
+function readLives(): Map<string, Live> {
+  const out = new Map<string, Live>();
+  const dir = path.join(USAGE_DIR, "live");
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith(".json")) continue;
+      try {
+        const l = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as Live;
+        out.set(f.slice(0, -5), l);
+      } catch {
+        // being written
+      }
+    }
+  } catch {
+    // none yet
+  }
+  return out;
+}
+
+/** What the economy hooks have done so far (cuts, re-read warnings). */
+function readEconomyEvents(): { trims: number; trimmedChars: number; rereads: number } {
+  const out = { trims: 0, trimmedChars: 0, rereads: 0 };
+  try {
+    for (const l of fs.readFileSync(path.join(USAGE_DIR, "economy.jsonl"), "utf8").split("\n")) {
+      if (!l) continue;
+      const e = JSON.parse(l) as { kind: string; chars?: number };
+      if (e.kind === "trim") { out.trims++; out.trimmedChars += e.chars ?? 0; }
+      if (e.kind === "reread") out.rereads++;
+    }
+  } catch {
+    // none yet
+  }
+  return out;
+}
+
+/** The diagrams under the session's docs/diagrams, newest first. */
+function listDiagrams(cwd: string): string[] {
+  const dir = path.join(cwd, "docs", "diagrams");
+  try {
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => path.join(dir, f));
+    return files.map((f) => [f, fs.statSync(f).mtimeMs] as const).sort((a, b) => b[1] - a[1]).map(([f]) => f);
+  } catch {
+    return [];
+  }
+}
+
+function readText(file: string | undefined): string | null {
+  if (!file) return null;
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function exportCsv(r: Report): string {
+  const file = path.resolve(`clamux-usage-${r.days[0]?.date ?? "today"}.csv`);
+  const rows = ["date,active_min,conversations,requests,tokens,output_tokens,cache_pct,peak_5h_pct,cost_usd"];
+  for (const d of r.days) {
+    rows.push([d.date, Math.round(d.activeS / 60), d.sessions, d.requests, d.tokens, d.out, d.cachePct.toFixed(1), d.peak5h ?? "", d.cost.toFixed(4)].join(","));
+  }
+  fs.writeFileSync(file, rows.join("\n") + "\n");
+  return file;
+}
+
 // Survive attach/detach, which re-renders the app.
 let remembered: string | undefined;
+let rememberedTab: Tab = "sessions";
 
 function App({ onAction }: { onAction: (a: Action) => void }) {
   const { exit } = useApp();
@@ -97,6 +185,41 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const [accountNames] = useTick(() => Object.keys(readAccounts()).sort());
   const [input, setInput] = useState("");
   const [msg, setMsg] = useState("");
+  // Tabs: sessions (the list), metrics, economy.
+  const [tab, setTabState] = useState<Tab>(rememberedTab);
+  const [scroll, setScroll] = useState(0);
+  const setTab = (t: Tab) => { rememberedTab = t; setTabState(t); setScroll(0); };
+  const [period, setPeriod] = useState(1);
+  const [acctFilter, setAcctFilter] = useState<string | null>(null);
+  const [groupFilter, setGroupFilter] = useState<string | null>(null);
+  const [report, setReport] = useState<Report | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [reportTick, setReportTick] = useState(0);
+  const [mSel, setMSel] = useState(0);
+  const [eSel, setESel] = useState(0);
+  const [lives] = useTick(readLives, 2000);
+  const [cfg, refreshCfg] = useTick(readConfig, 3000);
+  const [summary] = useTick(readSummary, 5000);
+  const [limits] = useTick(() => limitAccounts().map((a) => limitStatus(a)).filter((l) => l !== null), 5000);
+  const [measured, setMeasured] = useState<Measured[] | null>(() => readMeasure(defaultClaudeDir())?.items ?? null);
+  useEffect(() => {
+    if (tab === "sessions") return;
+    let cancelled = false;
+    setLoading(true);
+    // Deferred so the tab is drawn first: the first scan of a large history takes a moment.
+    const t = setTimeout(() => {
+      try {
+        const r = buildReport({ period, account: acctFilter, group: groupFilter });
+        if (!cancelled) setReport(r);
+        if (!acctFilter && !groupFilter) saveSummary(r);
+      } catch (e) {
+        if (!cancelled) setMsg(`could not read the usage history: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (!cancelled) setLoading(false);
+    }, 30);
+    const again = setTimeout(() => setReportTick((n) => n + 1), 30_000);
+    return () => { cancelled = true; clearTimeout(t); clearTimeout(again); };
+  }, [tab, period, acctFilter, groupFilter, reportTick]);
   // Ink keeps the raw key sequences on an internal emitter; key passthrough forwards them byte for byte.
   const keyEvents = (useStdin() as ReturnType<typeof useStdin> & { internal_eventEmitter?: EventEmitter })
     .internal_eventEmitter;
@@ -210,7 +333,14 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     if (mode.kind === "keys") return; // everything goes to the session
     if (key.ctrl && ch === "c") return exit();
     if (mode.kind === "new-dir" || mode.kind === "group-dir") return; // the folder picker has the keyboard
+    if (mode.kind === "diagram") return diagramKeys(ch, key);
+    if (mode.kind === "handoff") return handoffKeys(ch, key);
+    if (mode.kind === "profile") return profileKeys(ch, key);
+    if (mode.kind === "list" && key.tab) return setTab(TABS[(TABS.indexOf(tab) + (key.shift ? TABS.length - 1 : 1)) % TABS.length]!);
+    if (mode.kind === "list" && tab !== "sessions") return usageKeys(ch, key);
     if (mode.kind === "list") {
+      if (ch === "h" && sel) return openHandoff(sel.name);
+      if (ch === "v" && sel) return setMode(openDiagram(sel.name, sel.cwd));
       if (ch === "q") return exit();
       if (key.upArrow || ch === "k") return move(-1);
       if (key.downArrow || ch === "j") return move(1);
@@ -319,6 +449,199 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     }
   });
 
+  type Key = Parameters<Parameters<typeof useInput>[0]>[1];
+  const liveRows = rows.filter((r) => r.live);
+  const viewH = Math.max(3, termRows - 5);
+
+  const openDiagram = (name: string, cwd: string): Mode => ({ kind: "diagram", name, files: listDiagrams(cwd), idx: 0, top: 0, left: 0, full: false });
+  // Set while drawing: how far the diagram on screen can scroll.
+  const diagMax = useRef({ top: 0, left: 0, page: 10 });
+  const diagramKeys = (ch: string, key: Key) => {
+    if (mode.kind !== "diagram") return;
+    if (key.escape || ch === "q" || ch === "v") return toList();
+    const m = diagMax.current;
+    const clamp = (top: number, left: number) => setMode({ ...mode, top: Math.max(0, Math.min(m.top, top)), left: Math.max(0, Math.min(m.left, left)) });
+    if (key.upArrow || ch === "k") return clamp(mode.top - 1, mode.left);
+    if (key.downArrow || ch === "j") return clamp(mode.top + 1, mode.left);
+    if (key.pageUp || ch === "K") return clamp(mode.top - m.page, mode.left);
+    if (key.pageDown || ch === "J" || ch === " ") return clamp(mode.top + m.page, mode.left);
+    if (key.leftArrow || ch === "h") return clamp(mode.top, mode.left - 8);
+    if (key.rightArrow || ch === "l") return clamp(mode.top, mode.left + 8);
+    if (ch === "g" || key.home) return clamp(0, 0);
+    if (ch === "G" || key.end) return clamp(m.top, mode.left);
+    if (ch === "f" || key.return) return setMode({ ...mode, full: !mode.full, top: 0, left: 0 });
+    // [ older, ] newer
+    if ((ch === "[" || ch === "]") && mode.files.length > 1) {
+      const idx = Math.max(0, Math.min(mode.files.length - 1, mode.idx + (ch === "[" ? 1 : -1)));
+      return setMode({ ...mode, idx, top: 0, left: 0 });
+    }
+  };
+
+  const openHandoff = (name: string) => {
+    const row = rows.find((r) => r.name === name);
+    if (!row?.live) return setMsg(`'${name}' is not running`);
+    if (row.agent !== "claude") return setMsg("handoff works with Claude Code sessions");
+    if (row.state !== "idle") return setMsg(`'${name}' is ${row.state}: a handoff happens between turns`);
+    const pol = handoffPolicyFor(row.group);
+    setMsg("");
+    setMode({ kind: "handoff", name, phase: "ask", doc: null, model: null, switchTo: pol.model ?? "sonnet" });
+  };
+
+  const handoffKeys = (ch: string, key: Key) => {
+    if (mode.kind !== "handoff") return;
+    const name = mode.name;
+    if (mode.phase === "ask") {
+      if (key.escape || ch === "n" || ch === "q") return toList("handoff: not now");
+      if (ch === "h" || ch === "s") {
+        const model = ch === "s" ? mode.switchTo : null;
+        setMode({ ...mode, phase: "writing", model });
+        void prepareHandoff(name).then((r) => {
+          if (!r.ok) return toList(r.error);
+          setMode({ kind: "handoff", name, phase: "review", doc: r.doc, model, switchTo: null });
+        });
+      }
+      return;
+    }
+    if (mode.phase === "review") {
+      if (ch === "n" || key.escape) {
+        endHandoff(name);
+        return toList(`kept the conversation; the document stays in ~/.clamux/handoff/${name}`);
+      }
+      if (ch === "y" || ch === "h") {
+        const model = mode.model;
+        setMode({ ...mode, phase: "clearing" });
+        void finishHandoff(name, { model: model ?? undefined }).then((r) => {
+          toList(r.ok ? `handoff done: '${name}' continues on generation ${r.gen}${model ? ` with ${model}` : ""} and is saying where it picks up - the old conversation is kept` : r.error);
+          refresh();
+        });
+      }
+    }
+  };
+
+  const profileItems = (group: string, measure: Measured[] | null): ProfileItem[] => {
+    const g = groups[group];
+    const acctDir = (g?.account && readAccounts()[g.account]?.dir) || defaultClaudeDir();
+    const tok = (kind: "mcp" | "plugin", n: string) => measure?.find((m) => m.kind === kind && m.name === n);
+    const items: ProfileItem[] = mcpServers(acctDir, g?.dir ?? process.cwd()).map((m) => ({
+      kind: "mcp", name: m.name, tokens: tok("mcp", m.name)?.tokens ?? null, note: tok("mcp", m.name)?.note ?? "not measured",
+      on: !g?.profile?.mcp || g.profile.mcp.includes(m.name),
+    }));
+    for (const p of installedPlugins(acctDir)) {
+      if (!p.enabled) continue;
+      items.push({ kind: "plugin", name: p.id, tokens: tok("plugin", p.id)?.tokens ?? null, note: "", on: !g?.profile?.disablePlugins?.includes(p.id) });
+    }
+    return items;
+  };
+
+  const openProfile = (group?: string) => {
+    const g = group ?? ctxGroup ?? groupNames[0];
+    if (!g) return setMsg("profiles belong to groups: create one first (g on the sessions tab)");
+    setMsg("");
+    setMode({ kind: "profile", group: g, items: profileItems(g, measured), sel: 0, measuring: false });
+  };
+
+  const measureNow = (then?: (m: Measured[]) => void) => {
+    setMsg("measuring: starting each MCP server once to read its tool list...");
+    const dir = defaultClaudeDir();
+    void measureProfile(dir, process.cwd()).then((m) => {
+      saveMeasure(dir, process.cwd(), m);
+      setMeasured(m);
+      setMsg(`measured ${m.length} MCP servers and plugins`);
+      then?.(m);
+    }).catch((e) => setMsg(`measuring failed: ${e instanceof Error ? e.message : String(e)}`));
+  };
+
+  const profileKeys = (ch: string, key: Key) => {
+    if (mode.kind !== "profile") return;
+    const n = mode.items.length;
+    if (key.escape || ch === "q") return toList("profile: cancelled");
+    if (key.upArrow || ch === "k") return setMode({ ...mode, sel: n ? (mode.sel - 1 + n) % n : 0 });
+    if (key.downArrow || ch === "j") return setMode({ ...mode, sel: n ? (mode.sel + 1) % n : 0 });
+    if (key.leftArrow || key.rightArrow) {
+      const i = groupNames.indexOf(mode.group);
+      const g = groupNames[(i + (key.leftArrow ? groupNames.length - 1 : 1)) % groupNames.length] ?? mode.group;
+      return setMode({ ...mode, group: g, items: profileItems(g, measured), sel: 0 });
+    }
+    if (ch === " ") return setMode({ ...mode, items: mode.items.map((x, i) => (i === mode.sel ? { ...x, on: !x.on } : x)) });
+    if (ch === "a") return setMode({ ...mode, items: mode.items.map((x) => ({ ...x, on: true })) });
+    if (ch === "m") {
+      setMode({ ...mode, measuring: true });
+      const g = mode.group;
+      return measureNow((m) => setMode({ kind: "profile", group: g, items: profileItems(g, m).map((x) => ({ ...x, on: mode.items.find((y) => y.kind === x.kind && y.name === x.name)?.on ?? x.on })), sel: mode.sel, measuring: false }));
+    }
+    if (key.return) {
+      const mcp = mode.items.filter((x) => x.kind === "mcp");
+      const allMcp = mcp.every((x) => x.on);
+      const r = setGroup(mode.group, {
+        profile: { mcp: allMcp ? undefined : mcp.filter((x) => x.on).map((x) => x.name), disablePlugins: mode.items.filter((x) => x.kind === "plugin" && !x.on).map((x) => x.name) },
+      });
+      toList(r.ok ? `saved the context profile of '${mode.group}' - it applies to new sessions and the next start or handoff` : r.error);
+      return refresh();
+    }
+  };
+
+  const opts = report ? optimizations(report, cfg, groups) : [];
+  const usageKeys = (ch: string, key: Key) => {
+    if (ch === "q") return exit();
+    if (ch === "r") { setMsg("refreshing..."); return setReportTick((n) => n + 1); }
+    if (key.leftArrow || key.rightArrow) {
+      const i = PERIODS.indexOf(period);
+      return setPeriod(PERIODS[Math.max(0, Math.min(PERIODS.length - 1, i + (key.leftArrow ? -1 : 1)))] ?? 1);
+    }
+    if (ch === "a") {
+      const all = [null, "default", ...accountNames];
+      return setAcctFilter(all[(all.indexOf(acctFilter) + 1) % all.length] ?? null);
+    }
+    if (key.pageDown || ch === "J") return setScroll((v) => v + Math.max(1, viewH - 2));
+    if (key.pageUp || ch === "K") return setScroll((v) => Math.max(0, v - Math.max(1, viewH - 2)));
+    if (ch === "j") return setScroll((v) => v + 1);
+    if (ch === "k") return setScroll((v) => Math.max(0, v - 1));
+    if (tab === "metrics") {
+      if (ch === "g") {
+        const all = [null, ...groupNames];
+        return setGroupFilter(all[(all.indexOf(groupFilter) + 1) % all.length] ?? null);
+      }
+      const n = liveRows.length;
+      if (key.upArrow) return setMSel((v) => (n ? (v - 1 + n) % n : 0));
+      if (key.downArrow) return setMSel((v) => (n ? (v + 1) % n : 0));
+      const cur = liveRows[Math.min(mSel, n - 1)];
+      if (key.return && cur) { onAction({ attach: cur.name }); return exit(); }
+      if (ch === "h" && cur) return openHandoff(cur.name);
+      if (ch === "v" && cur) return setMode(openDiagram(cur.name, cur.cwd));
+      if (ch === "e" && report) {
+        try { return setMsg(`exported ${exportCsv(report)}`); } catch (e) { return setMsg(e instanceof Error ? e.message : String(e)); }
+      }
+      return;
+    }
+    // economy
+    const n = opts.length;
+    if (key.upArrow) return setESel((v) => (n ? (v - 1 + n) % n : 0));
+    if (key.downArrow) return setESel((v) => (n ? (v + 1) % n : 0));
+    if (ch === "p") return openProfile();
+    if (ch === "m") return measureNow();
+    const o = opts[eSel];
+    if ((ch === " " || key.return) && o) {
+      const h = cfg.handoff ?? {};
+      const eco = cfg.economy ?? {};
+      if (o.key === "handoff") {
+        const next = h.mode === "auto" ? "off" : h.mode === "off" ? "suggest" : "auto";
+        writeConfig({ handoff: { ...h, mode: next } });
+        setMsg(`handoff for sessions without a group policy: ${next === "auto" ? "automatic" : next}`);
+      } else if (o.key === "idle") {
+        writeConfig({ handoff: { ...h, idle: !h.idle } });
+        setMsg(`handoff after >5 min idle: ${h.idle ? "off" : "on"}`);
+      } else if (o.key === "reread") {
+        writeConfig({ economy: { ...eco, rereadWarn: eco.rereadWarn === false } });
+        setMsg(`re-read warnings: ${eco.rereadWarn === false ? "on" : "off"} (new turns pick it up at once)`);
+      } else if (o.key === "trim") {
+        writeConfig({ economy: { ...eco, trimBash: !eco.trimBash } });
+        setMsg(`cutting long Bash output: ${eco.trimBash ? "off" : "on"}`);
+      } else if (o.key === "profile") return openProfile();
+      else setMsg(o.action);
+      refreshCfg();
+    }
+  };
+
   const start = async (name: string, group: string | null, dir: string | undefined, sessionId?: string) => {
     setMsg(`starting '${name}' (${newAgent})...`);
     const notify = (group ? groups[group]?.notify : undefined) ?? true;
@@ -376,9 +699,12 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
 
   const accountTag = newAgent === "claude" && accountNames.length ? ` (account: ${newAccount ?? "default"})` : "";
   const accountKeys = newAgent === "claude" && accountNames.length ? ", ↑↓: account" : "";
-  const leftW = Math.min(48, Math.max(30, Math.floor(cols * 0.38)));
+  const leftW = Math.min(cols >= 140 ? 62 : 48, Math.max(30, Math.floor(cols * 0.38)));
+  // Context and cost columns in the list when it is wide enough.
+  const wideList = leftW >= 50;
+  const selLive = sel ? lives.get(sel.name) : undefined;
   const bodyH = termRows - 4; // header + footer(2) + slack so Ink never fills the whole screen
-  const previewLines = Math.max(1, bodyH - 4);
+  const previewLines = Math.max(1, bodyH - 5);
   const lines = shown.split("\n");
   while (lines.length && !lines[lines.length - 1]?.trim()) lines.pop();
   const tail = lines.slice(-previewLines);
@@ -389,125 +715,215 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const editing = mode.kind === "group-dir" ? groups[mode.name] : undefined;
   const info = selGroup ? groups[selGroup] : undefined;
 
+  // Header: the tabs, then what is running and how much of the limits is used.
+  const header: Line = [...tabBar(tab), { t: `${rows.length} session${rows.length === 1 ? "" : "s"}`, dim: true }];
+  for (const [st, c, n] of counts) header.push({ t: `  ${n} ${st}`, c });
+  for (const l of limits) {
+    if (!l || !l.five || l.five.expired) continue;
+    const warn = l.five.projected >= 90;
+    header.push({ t: "  │ ", dim: true }, { t: `${l.account} 5h ` }, { t: `${fmtPct(l.five.pct)} ↻${fmtLeft(l.five.resetsAt)}`, c: warn ? "yellow" : undefined });
+    if (l.seven && !l.seven.expired) header.push({ t: ` week ${fmtPct(l.seven.pct)}`, c: l.seven.projected >= 90 ? "yellow" : undefined });
+  }
+  if (summary && summary.day === dayKey(Date.now())) header.push({ t: "  │ today ", dim: true }, { t: fmtUsd(summary.todayCost), bold: true });
+  const W = Math.max(60, cols - 1);
+  let view: Line[] = [];
+  if (tab !== "sessions") {
+    if (!report) view = [[{ t: loading ? "reading Claude Code transcripts..." : "no data", dim: true }]];
+    else if (tab === "metrics") {
+      view = metricsLines({
+        report, rows, lives, cols: W, now: Date.now(), accounts: accountNames, groups: groupNames,
+        threshold: (g) => handoffPolicyFor(g).at, sel: Math.min(mSel, Math.max(0, liveRows.length - 1)),
+      });
+    } else {
+      view = economyLines({ report, cols: W, sel: Math.min(eSel, Math.max(0, opts.length - 1)), opts, measure: measured, events: readEconomyEvents() });
+    }
+  }
+  const top2 = Math.max(0, Math.min(scroll, view.length - bodyH));
+  let overlay: Line[] | null = null;
+  if (mode.kind === "handoff") {
+    const l = lives.get(mode.name) ?? null;
+    overlay = handoffLines({
+      name: mode.name, live: l, threshold: handoffPolicyFor(rows.find((r) => r.name === mode.name)?.group).at,
+      est: estimateHandoff(l?.ctx ?? 0, 1500), phase: mode.phase, doc: mode.doc, model: mode.phase === "ask" ? mode.switchTo : mode.model,
+      cols: W, rows: termRows,
+    });
+  } else if (mode.kind === "profile") {
+    overlay = profileLines({ group: mode.group, groups: groupNames, items: mode.items, sel: mode.sel, cols: W, measuring: mode.measuring, baseTokens: report?.econ.baseTokens ?? 0 });
+  } else if (mode.kind === "diagram") {
+    const file = mode.files[mode.idx] ?? null;
+    const h = mode.full ? termRows - 2 : bodyH;
+    const v = diagramLines({ file, text: readText(file ?? undefined), cols: mode.full ? cols - 1 : W - 2, rows: h, top: mode.top, left: mode.left, index: mode.idx, count: mode.files.length });
+    diagMax.current = { top: v.maxTop, left: v.maxLeft, page: Math.max(1, h - 4) };
+    overlay = v.lines;
+  }
+  const diagramFooter = mode.kind === "diagram"
+    ? `↑↓ j/k scroll  PgUp/PgDn  ←→ h/l pan  g/G top/end${mode.files.length > 1 ? "  [ ] older/newer" : ""}  f ${mode.full ? "exit full screen" : "full screen"}  esc back`
+    : "";
+  if (mode.kind === "diagram" && mode.full && overlay) {
+    // Full screen: the diagram alone, with one line of keys.
+    return (
+      <Box flexDirection="column" height={termRows - 1}>
+        <Box height={termRows - 2} flexShrink={0} overflow="hidden">
+          <Lines lines={overlay.slice(0, termRows - 2)} />
+        </Box>
+        <Text dimColor wrap="truncate-end">{diagramFooter}</Text>
+      </Box>
+    );
+  }
+
   return (
     <Box flexDirection="column" height={termRows - 1}>
       <Box height={1} overflow="hidden">
-        <Text wrap="truncate-end">
-          <Text bold color="cyan">clamux</Text>
-          <Text dimColor>  {rows.length} session{rows.length === 1 ? "" : "s"}</Text>
-          {counts.map(([s, c, n]) => (
-            <Text key={s} color={c}>  {n} {s}</Text>
-          ))}
-        </Text>
+        <Lines lines={[header]} />
       </Box>
 
-      <Box height={bodyH} flexShrink={0} overflow="hidden">
-        <Box flexDirection="column" width={leftW} flexShrink={0} borderStyle="round" borderColor="gray" paddingX={1} overflow="hidden">
-          {items.length === 0 && <Text dimColor>No sessions. Press n to create one, g for a group.</Text>}
-          {items.slice(top, top + listH).map((it, i) => {
-            const on = top + i === idx;
-            if (it.kind === "label") return <Box key="label" height={1} flexShrink={0}><Text dimColor wrap="truncate-end">  ─ {it.text} ─</Text></Box>;
-            if (it.kind === "group") {
+      {overlay ? (
+        <Box height={bodyH} flexShrink={0} overflow="hidden" paddingX={1}>
+          <Lines lines={overlay.slice(0, bodyH)} />
+        </Box>
+      ) : tab !== "sessions" ? (
+        <Box height={bodyH} flexShrink={0} overflow="hidden" flexDirection="column">
+          <Lines lines={view.slice(top2, top2 + bodyH)} />
+        </Box>
+      ) : (
+        <Box height={bodyH} flexShrink={0} overflow="hidden">
+          <Box flexDirection="column" width={leftW} flexShrink={0} borderStyle="round" borderColor="gray" paddingX={1} overflow="hidden">
+            {items.length === 0 && <Text dimColor>No sessions. Press n to create one, g for a group.</Text>}
+            {items.slice(top, top + listH).map((it, i) => {
+              const on = top + i === idx;
+              if (it.kind === "label") return <Box key="label" height={1} flexShrink={0}><Text dimColor wrap="truncate-end">  ─ {it.text} ─</Text></Box>;
+              if (it.kind === "group") {
+                return (
+                  <Box key={`g:${it.name}`} height={1} flexShrink={0}>
+                    <Box flexShrink={1}><Text color="blue" bold={on} inverse={on} wrap="truncate-end">{it.folded ? "▸" : "▾"} {it.name}</Text></Box>
+                    <Box flexShrink={0}><Text dimColor> ({it.count})</Text></Box>
+                  </Box>
+                );
+              }
+              const r = it.row;
               return (
-                <Box key={`g:${it.name}`} height={1} flexShrink={0}>
-                  <Box flexShrink={1}><Text color="blue" bold={on} inverse={on} wrap="truncate-end">{it.folded ? "▸" : "▾"} {it.name}</Text></Box>
-                  <Box flexShrink={0}><Text dimColor> ({it.count})</Text></Box>
+                <Box key={r.name} height={1} flexShrink={0}>
+                  <Box flexShrink={0}><Text color={colorOf(r)}>{it.indent ? "  " : ""}{on ? "▸" : " "}● </Text></Box>
+                  <Box flexGrow={1} flexShrink={1} marginRight={1}>
+                    <Text bold={on || r.unread} wrap="truncate-end">{r.name}</Text>
+                  </Box>
+                  <Box width={9} flexShrink={0}><Text color={colorOf(r)} bold={r.unread} wrap="truncate">{stateOf(r)}</Text></Box>
+                {wideList && (() => {
+                  const l = r.live ? lives.get(r.name) : undefined;
+                  const hot = !!l && l.ctx >= handoffPolicyFor(r.group).at;
+                  return (
+                    <>
+                      <Box width={5} flexShrink={0} justifyContent="flex-end"><Text color={hot ? "yellow" : undefined} dimColor={!hot} wrap="truncate">{l ? fmtPct(l.ctxPct) : "-"}</Text></Box>
+                      <Box width={8} flexShrink={0} justifyContent="flex-end"><Text wrap="truncate">{l ? fmtUsd(l.cost) : ""}</Text></Box>
+                    </>
+                  );
+                })()}
+                  <Box width={6} flexShrink={0} justifyContent="flex-end"><Text dimColor wrap="truncate">{fmtAge(r.ageS)}</Text></Box>
                 </Box>
               );
-            }
-            const r = it.row;
-            return (
-              <Box key={r.name} height={1} flexShrink={0}>
-                <Box flexShrink={0}><Text color={colorOf(r)}>{it.indent ? "  " : ""}{on ? "▸" : " "}● </Text></Box>
-                <Box flexGrow={1} flexShrink={1} marginRight={1}>
-                  <Text bold={on || r.unread} wrap="truncate-end">{r.name}</Text>
-                </Box>
-                <Box width={9} flexShrink={0}><Text color={colorOf(r)} bold={r.unread} wrap="truncate">{stateOf(r)}</Text></Box>
-                <Box width={6} flexShrink={0} justifyContent="flex-end"><Text dimColor wrap="truncate">{fmtAge(r.ageS)}</Text></Box>
-              </Box>
-            );
-          })}
-        </Box>
+            })}
+          </Box>
 
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} width={0} borderStyle="round" overflow="hidden"
-          borderColor={mode.kind === "keys" ? "magenta" : mode.kind === "new-dir" || mode.kind === "group-dir" ? "cyan" : "gray"}
-          paddingX={1}>
-          {mode.kind === "new-dir" ? (
-            <>
-              <Text wrap="truncate-end">
-                <Text bold color="cyan">folder for '{mode.name}'</Text>
-                {mode.group ? <Text color="blue">  in {mode.group}</Text> : null}
-                {newAccount && newAgent === "claude" ? <Text color="magenta">  as {newAccount}</Text> : null}
-                <Text dimColor>  [{newAgent}, Tab: switch]</Text>
-              </Text>
-              <DirPicker
-                key={`new:${mode.name}`}
-                start={pickerGroup?.dir ?? process.cwd()} height={bodyH - 3} active
-                onPick={(dir) => void start(mode.name, mode.group, dir)}
-                onCancel={() => toList("cancelled")}
-                onTab={() => setNewAgent((a) => (a === "claude" ? "agy" : "claude"))}
-              />
-            </>
-          ) : mode.kind === "group-dir" ? (
-            <>
-              <Text wrap="truncate-end">
-                <Text bold color="cyan">default folder for group '{mode.name}'</Text>
-                <Text dimColor>  [{newAgent}, Tab: switch]</Text>
-              </Text>
-              <DirPicker
-                key={`group:${mode.name}`}
-                start={editing?.dir ?? process.cwd()} height={bodyH - 3} active
-                onPick={(dir) => { setMode({ kind: "group-notify", name: mode.name, dir }); }}
-                onCancel={() => toList("cancelled")}
-                onTab={() => setNewAgent((a) => (a === "claude" ? "agy" : "claude"))}
-              />
-            </>
-          ) : selGroup ? (
-            <>
-              <Text wrap="truncate-end"><Text bold color="blue">group {selGroup}</Text></Text>
-              <Text wrap="truncate-end"><Text dimColor>folder   </Text>{info?.dir ? home(info.dir) : "(current directory)"}</Text>
-              <Text><Text dimColor>notify   </Text>{info?.notify === false ? "off" : "on"}</Text>
-              <Text><Text dimColor>agent    </Text>{info?.agent ?? "claude"}</Text>
-              {info?.account ? <Text><Text dimColor>account  </Text><Text color="magenta">{info.account}</Text></Text> : null}
-              {info?.args?.length ? <Text wrap="truncate-end"><Text dimColor>args     </Text>{info.args.join(" ")}</Text> : null}
-              <Text> </Text>
-              <Text dimColor>sessions</Text>
-              {rows.filter((r) => r.group === selGroup).map((r) => (
-                <Text key={r.name} wrap="truncate-end">
-                  <Text color={colorOf(r)}>● </Text>{r.name}<Text dimColor>  {stateOf(r)}</Text>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} width={0} borderStyle="round" overflow="hidden"
+            borderColor={mode.kind === "keys" ? "magenta" : mode.kind === "new-dir" || mode.kind === "group-dir" ? "cyan" : "gray"}
+            paddingX={1}>
+            {mode.kind === "new-dir" ? (
+              <>
+                <Text wrap="truncate-end">
+                  <Text bold color="cyan">folder for '{mode.name}'</Text>
+                  {mode.group ? <Text color="blue">  in {mode.group}</Text> : null}
+                  {newAccount && newAgent === "claude" ? <Text color="magenta">  as {newAccount}</Text> : null}
+                  <Text dimColor>  [{newAgent}, Tab: switch]</Text>
                 </Text>
-              ))}
-              {!rows.some((r) => r.group === selGroup) && <Text dimColor>none yet - press n to start one here</Text>}
-            </>
-          ) : sel ? (
-            <>
-              <Text wrap="truncate-end">
-                <Text bold>{sel.name}</Text>
-                {sel.group ? <Text color="blue">  {sel.group}</Text> : null}
-                <Text dimColor>  [{sel.agent}]</Text>
-                {sel.account ? <Text color="magenta">  {sel.account}</Text> : null}
-                <Text color={COLOR[sel.state]}>  {sel.state}</Text>
-                {sel.detail ? <Text dimColor>  {sel.detail}</Text> : null}
-                <Text dimColor>  {home(sel.cwd)}</Text>
-              </Text>
+                <DirPicker
+                  key={`new:${mode.name}`}
+                  start={pickerGroup?.dir ?? process.cwd()} height={bodyH - 3} active
+                  onPick={(dir) => void start(mode.name, mode.group, dir)}
+                  onCancel={() => toList("cancelled")}
+                  onTab={() => setNewAgent((a) => (a === "claude" ? "agy" : "claude"))}
+                />
+              </>
+            ) : mode.kind === "group-dir" ? (
+              <>
+                <Text wrap="truncate-end">
+                  <Text bold color="cyan">default folder for group '{mode.name}'</Text>
+                  <Text dimColor>  [{newAgent}, Tab: switch]</Text>
+                </Text>
+                <DirPicker
+                  key={`group:${mode.name}`}
+                  start={editing?.dir ?? process.cwd()} height={bodyH - 3} active
+                  onPick={(dir) => { setMode({ kind: "group-notify", name: mode.name, dir }); }}
+                  onCancel={() => toList("cancelled")}
+                  onTab={() => setNewAgent((a) => (a === "claude" ? "agy" : "claude"))}
+                />
+              </>
+            ) : selGroup ? (
+              <>
+                <Text wrap="truncate-end"><Text bold color="blue">group {selGroup}</Text></Text>
+                <Text wrap="truncate-end"><Text dimColor>folder   </Text>{info?.dir ? home(info.dir) : "(current directory)"}</Text>
+                <Text><Text dimColor>notify   </Text>{info?.notify === false ? "off" : "on"}</Text>
+                <Text><Text dimColor>agent    </Text>{info?.agent ?? "claude"}</Text>
+                {info?.account ? <Text><Text dimColor>account  </Text><Text color="magenta">{info.account}</Text></Text> : null}
+                {info?.args?.length ? <Text wrap="truncate-end"><Text dimColor>args     </Text>{info.args.join(" ")}</Text> : null}
+                <Text> </Text>
+                <Text dimColor>sessions</Text>
+                {rows.filter((r) => r.group === selGroup).map((r) => (
+                  <Text key={r.name} wrap="truncate-end">
+                    <Text color={colorOf(r)}>● </Text>{r.name}<Text dimColor>  {stateOf(r)}</Text>
+                  </Text>
+                ))}
+                {!rows.some((r) => r.group === selGroup) && <Text dimColor>none yet - press n to start one here</Text>}
+              </>
+            ) : sel ? (
+              <>
+                <Text wrap="truncate-end">
+                  <Text bold>{sel.name}</Text>
+                  {sel.group ? <Text color="blue">  {sel.group}</Text> : null}
+                  <Text dimColor>  [{sel.agent}]</Text>
+                  {sel.account ? <Text color="magenta">  {sel.account}</Text> : null}
+                  <Text color={COLOR[sel.state]}>  {sel.state}</Text>
+                  {sel.detail ? <Text dimColor>  {sel.detail}</Text> : null}
+                  <Text dimColor>  {home(sel.cwd)}</Text>
+                </Text>
+                {selLive && sel.live ? (
+                <Lines lines={[[
+                  { t: `${selLive.model} · ctx `, dim: true },
+                  { t: "█".repeat(Math.round(Math.min(100, selLive.ctxPct) / 10)), c: selLive.ctx >= handoffPolicyFor(sel.group).at ? "yellow" : "green" },
+                  { t: "░".repeat(10 - Math.round(Math.min(100, selLive.ctxPct) / 10)), dim: true },
+                  { t: ` ${fmtPct(selLive.ctxPct)} (${fmtTok(selLive.ctx)})`, c: selLive.ctx >= handoffPolicyFor(sel.group).at ? "yellow" : undefined },
+                  { t: ` · ${fmtUsd(selLive.cost)}`, dim: true },
+                  ...(selLive.ctx >= handoffPolicyFor(sel.group).at ? [{ t: "  ⇢ h: handoff", c: "yellow" }] : []),
+                ]]} />
+              ) : <Text> </Text>}
               {sel.live ? (
-                tail.map((l, i) => <Text key={i} wrap="truncate-end">{l || " "}</Text>)
-              ) : (
-                <Text dimColor>{sel.resumable ? "session is not running - press r to resume it" : "session is not running"}</Text>
-              )}
-            </>
-          ) : (
-            <Text dimColor>nothing selected</Text>
-          )}
+                  tail.map((l, i) => <Text key={i} wrap="truncate-end">{l || " "}</Text>)
+                ) : (
+                  <Text dimColor>{sel.resumable ? "session is not running - press r to resume it" : "session is not running"}</Text>
+                )}
+              </>
+            ) : (
+              <Text dimColor>nothing selected</Text>
+            )}
+          </Box>
         </Box>
-      </Box>
+      )}
 
       <Box flexDirection="column">
-        {mode.kind === "list" && (
+        {mode.kind === "list" && tab !== "sessions" && (
+          <Text dimColor wrap="truncate-end">
+            {tab === "metrics"
+              ? "⇥ tabs  ←→ period  a account  g group  ↑↓ session  ⏎ attach  h handoff  v diagram  j/k PgUp/PgDn scroll  e export CSV  r refresh  q quit"
+              : "⇥ tabs  ↑↓ choose  space on/off  p context profiles  m measure MCP/plugins  ←→ period  a account  j/k scroll  r refresh  q quit"}
+          </Text>
+        )}
+        {mode.kind === "profile" && <Text dimColor wrap="truncate-end">↑↓ choose  space on/off  ←→ group  m measure  a all on  ⏎ save  esc cancel</Text>}
+        {mode.kind === "handoff" && <Text dimColor wrap="truncate-end">{mode.phase === "review" ? "y clear and continue from the document  n keep the conversation" : mode.phase === "ask" ? "h hand off  s hand off and switch model  esc not now" : "working..."}</Text>}
+        {mode.kind === "diagram" && <Text dimColor wrap="truncate-end">{diagramFooter}</Text>}
+        {mode.kind === "list" && tab === "sessions" && (
           <Text dimColor wrap="truncate-end">
             {selGroup
               ? "↑↓ select  ⏎ fold  n new session here  u new from id  e edit group  d delete group  g new group  q quit"
-              : "↑↓ select  ⏎ attach (Ctrl-b d: back)  i keys  n new  u new from id  r resume  s send  C clone  , rename  x kill  d delete  m move to group  g new group  c clean  q quit"}
+              : "↑↓ select  ⏎ attach (Ctrl-b d: back)  ⇥ metrics  i keys  n new  u new from id  r resume  s send  h handoff  v diagram  C clone  , rename  x kill  d delete  m move  g new group  c clean  q quit"}
           </Text>
         )}
         {mode.kind === "group-dir" && (

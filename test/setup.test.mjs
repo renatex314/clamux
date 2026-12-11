@@ -41,6 +41,27 @@ describe("clamux setup", () => {
     assert.match(text, /create_session/);
   });
 
+  test("writes the Claude Code plugin marketplace and installs the plugin from it", () => {
+    const market = path.join(tmp, ".clamux/plugin");
+    const m = JSON.parse(fs.readFileSync(path.join(market, ".claude-plugin/marketplace.json"), "utf8"));
+    assert.equal(m.name, "clamux");
+    assert.equal(m.plugins[0].source, "./plugin");
+    const p = JSON.parse(fs.readFileSync(path.join(market, "plugin/.claude-plugin/plugin.json"), "utf8"));
+    assert.equal(p.name, "clamux");
+    for (const c of ["status", "stats", "diagram", "handoff"]) {
+      const text = fs.readFileSync(path.join(market, `plugin/commands/${c}.md`), "utf8");
+      assert.match(text, /^---\ndescription: .+/);
+    }
+    // Commands run this very build, with a permission pattern that matches them.
+    const status = fs.readFileSync(path.join(market, "plugin/commands/status.md"), "utf8");
+    const cliFwd = cli.replace(/\\/g, "/");
+    assert.ok(status.includes(`${cliFwd} card`), status);
+    assert.match(status, /allowed-tools: Bash\(.+ card:\*\)/);
+    const log = logged();
+    assert.ok(log.includes(`plugin marketplace add ${market}`), log.join("\n"));
+    assert.ok(log.includes("plugin install clamux@clamux --scope user"), log.join("\n"));
+  });
+
   test("uses the bare `clamux` command when it is on PATH (a global install)", () => {
     fs.rmSync(calls);
     const shim = path.join(bin, process.platform === "win32" ? "clamux.cmd" : "clamux");
@@ -64,7 +85,8 @@ describe("clamux setup", () => {
     fs.rmSync(calls, { force: true });
     const r = run(["setup", "--remove"]);
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.deepEqual(logged(), ["mcp remove clamux --scope user"]);
+    assert.deepEqual(logged(), ["mcp remove clamux --scope user", "plugin uninstall clamux@clamux --scope user", "plugin marketplace remove clamux"]);
+    assert.equal(fs.existsSync(path.join(tmp, ".clamux/plugin")), false);
     assert.equal(fs.existsSync(path.dirname(skill)), false);
   });
 

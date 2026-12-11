@@ -35,6 +35,20 @@ const { Clamux, ClamuxError } = await import("../dist/index.js");
 const code = async (p) => p.then(() => "no error", (e) => (e instanceof ClamuxError ? e.code : `other: ${e}`));
 const throwsCode = (fn) => { try { fn(); return "no error"; } catch (e) { return e instanceof ClamuxError ? e.code : `other: ${e}`; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// On Windows node-pty keeps the ConPTY's conout worker and pipes open after the program exits, which keeps this file
+// (and the suite) from ever ending. Nothing is read from them once it has exited, so let them go then.
+const spawnPty = (...args) => {
+  const p = pty.spawn(...args);
+  if (process.platform === "win32") {
+    p.onExit(() => {
+      const ag = p._agent;
+      ag?._conoutSocketWorker?._worker?.unref();
+      ag?._inSocket?.unref();
+      ag?._outSocket?.unref();
+    });
+  }
+  return p;
+};
 
 describe("Clamux SDK", () => {
   const cx = new Clamux();
@@ -117,7 +131,7 @@ describe("Clamux SDK", () => {
   });
 
   test("attach shows the screen, forwards typing, and Ctrl-b d detaches without ending the session", async () => {
-    const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "attach", "a"], {
+    const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js"), "attach", "a"], {
       name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: process.env,
     });
     let out = "";
@@ -154,7 +168,7 @@ describe("Clamux SDK", () => {
       ["win32-input-mode", ["\x1b[17;29;0;1;8;1_\x1b[66;48;2;1;8;1_\x1b[66;48;2;0;8;1_\x1b[17;29;0;0;0;1_", "\x1b[68;32;100;1;0;1_\x1b[68;32;100;0;0;1_"]],
     ];
     for (const [what, writes] of cases) {
-      const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "attach", "a"], {
+      const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js"), "attach", "a"], {
         name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: process.env,
       });
       let out = "";
@@ -181,7 +195,7 @@ describe("Clamux SDK", () => {
     }
     await cx.waitForIdle("lf", { timeoutMs: 8000 });
     const term = new Terminal({ cols: 100, rows: 30, allowProposedApi: true });
-    const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "attach", "lf"], {
+    const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js"), "attach", "lf"], {
       name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: process.env,
     });
     let out = "";
@@ -214,7 +228,7 @@ describe("Clamux SDK", () => {
       delete process.env.FAKE_WIN32_INPUT;
     }
     await cx.waitForIdle("w32", { timeoutMs: 8000 });
-    const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js"), "attach", "w32"], {
+    const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js"), "attach", "w32"], {
       name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: process.env,
     });
     let out = "";
@@ -499,7 +513,7 @@ describe("Clamux SDK", () => {
     cx.setGroup("f2", { dir: tmp });
     const ui = path.join(tmp, ".clamux/ui.json");
     const dashboard = async (keys) => {
-      const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js")], { cols: 120, rows: 30, cwd: tmp, env: process.env });
+      const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js")], { cols: 120, rows: 30, cwd: tmp, env: process.env });
       let out = "";
       p.onData((d) => { out += d; });
       const until = async (re) => {
@@ -589,7 +603,7 @@ describe("Clamux SDK", () => {
       delete process.env.FAKE_BRACKETED;
     }
     await cx.waitForIdle("0p", { timeoutMs: 8000 });
-    const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js")], { cols: 120, rows: 30, cwd: tmp, env: process.env });
+    const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js")], { cols: 120, rows: 30, cwd: tmp, env: process.env });
     let out = "";
     let exited = false;
     p.onData((d) => { out += d; });
@@ -674,7 +688,7 @@ describe("Clamux SDK", () => {
     }
     try {
       const term = new Terminal({ cols: 90, rows: 20, allowProposedApi: true });
-      const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js")], { cols: 90, rows: 20, cwd: tmp, env: process.env });
+      const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js")], { cols: 90, rows: 20, cwd: tmp, env: process.env });
       p.onData((d) => term.write(d));
       await sleep(1500);
       for (let i = 0; i < 30; i++) { p.write("\x1b[B"); await sleep(30); }
@@ -703,7 +717,7 @@ describe("Clamux SDK", () => {
       fs.writeFileSync(path.join(tmp, ".clamux/saved", `${n}.json`), JSON.stringify({ cwd: tmp, agent: "claude", claudeArgs: [], notify: false, sessionId: null, transcriptPath: null, savedAt: 0 }));
     }
     const term = new Terminal({ cols: 100, rows: 30, allowProposedApi: true });
-    const p = pty.spawn(process.execPath, [path.join(root, "dist/cli.js")], { cols: 100, rows: 30, cwd: tmp, env: process.env });
+    const p = spawnPty(process.execPath, [path.join(root, "dist/cli.js")], { cols: 100, rows: 30, cwd: tmp, env: process.env });
     p.onData((d) => term.write(d));
     const selected = () => {
       const b = term.buffer.active;

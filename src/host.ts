@@ -1,14 +1,19 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { childEnv } from "./env.js";
-import { RUN_DIR, configFile, endpointFor, errorFile, idFile, registryFile, screenFile } from "./paths.js";
+import { RUN_DIR, configFile, endpointFor, errorFile, idFile, registryFile, screenFile, selfPath } from "./paths.js";
+import { handoffRunning } from "./handoff.js";
+import { grewSinceStart, handoffPolicyFor } from "./policy.js";
+import { readSaved } from "./saved.js";
+import { readLive } from "./usage/limits.js";
 import { readMessages, send, type Msg } from "./ipc.js";
 import { removeRunFiles, writeRegistry } from "./registry.js";
 import type { Agent } from "./saved.js";
 import { notify } from "./notify.js";
-import { readStatus, writeStatus } from "./status.js";
+import { readStatus, writeStatus, type Status } from "./status.js";
 
 export interface HostConfig {
   cwd: string;
@@ -16,6 +21,8 @@ export interface HostConfig {
   claudeArgs: string[];
   cols: number;
   rows: number;
+  /** This session's own `claude --settings` file (hooks, status line, group profile); older starts used the shared one. */
+  settings?: string;
 }
 
 /** node-pty ships its spawn-helper without the execute bit on some installs, which breaks every spawn. */
@@ -124,7 +131,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
     ? cfg.claudeArgs
     : ["--dangerously-skip-permissions", ...cfg.claudeArgs];
   const agentCmd = isAgy ? "agy" : "claude";
-  const resolved = resolveCommand(agentCmd, isAgy ? agyArgs : ["--settings", settingsPath, ...cfg.claudeArgs], cfg.cwd);
+  const resolved = resolveCommand(agentCmd, isAgy ? agyArgs : ["--settings", cfg.settings ?? settingsPath, ...cfg.claudeArgs], cfg.cwd);
   if (!resolved) {
     throw new Error(`'${agentCmd}' was not found on PATH (is ${isAgy ? "Antigravity CLI" : "Claude Code"} installed?)`);
   }
@@ -371,9 +378,51 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
     }, NOTIFY_POLL_MS).unref();
   }
 
+  // Automatic handoff (a group setting): when a turn ends with a large context, or the session has sat idle past the
+  // prompt cache lifetime. `clamux handoff --auto` checks the policy and the context again before doing anything.
+  if (!isAgy) {
+    let last = readStatus(name)?.state;
+    let triedFor = 0;
+    setInterval(() => {
+      const st = readStatus(name);
+      if (!st) return;
+      const prev = last;
+      last = st.state;
+      const idleFor = st.state === "idle" ? Date.now() / 1000 - (st.since ?? 0) : 0;
+      const endedTurn = st.state === "idle" && prev === "working";
+      const idleLong = idleFor > IDLE_HANDOFF_S && (st.since ?? 0) !== triedFor;
+      if (!endedTurn && !idleLong) return;
+      if (!wantsAutoHandoff(name, endedTurn, st)) return;
+      triedFor = st.since ?? 0;
+      try {
+        spawn(process.execPath, [selfPath(), "handoff", name, "--auto"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+      } catch {
+        // next time
+      }
+    }, 2000).unref();
+  }
+
   writeId();
   writeScreen();
   writeRegistry(name, { pid: process.pid, endpoint, cwd: cfg.cwd, startedAt: Date.now() / 1000 });
+}
+
+/** The prompt cache lives 5 minutes: after that the next request writes the whole context again. */
+const IDLE_HANDOFF_S = 5 * 60 + 30;
+
+/** Whether the session's group asks for an automatic handoff now (cheap: small files and the transcript's head). */
+function wantsAutoHandoff(name: string, endedTurn: boolean, st: Status): boolean {
+  const h = handoffPolicyFor(readSaved(name)?.group);
+  if (h.mode === "off" || (h.mode !== "auto" && !h.idle)) return false;
+  // A handoff under way: the turn that writes its document ends with the old context.
+  if (handoffRunning(name)) return false;
+  const live = readLive(name);
+  // A reading of another conversation (the one before a /clear) says nothing about this one.
+  if (!live || (live.sessionId && st.session_id && live.sessionId !== st.session_id)) return false;
+  const ctx = live.ctx;
+  const at = h.at;
+  const due = endedTurn ? h.mode === "auto" && ctx >= at : h.idle === true && ctx >= at / 2;
+  return due && grewSinceStart(ctx, at, st.transcript_path ?? live.transcriptPath);
 }
 
 /** Entry point of `clamux host <name>`: any failure is written where `createSession` will find it. */

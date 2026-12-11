@@ -25,6 +25,9 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 - **Groups** with defaults for new sessions: the folder they start in, notifications, agent, arguments, and account.
 - **Several Claude accounts** side by side, e.g. personal and work subscriptions, each session under the one you pick.
 - **Desktop notifications** when a session finishes or needs your permission.
+- **Usage limits and cost, in the terminal**: how much of the 5-hour and weekly limits each account has used and when it runs out at the current pace, cost per day, project, model and tool, and where the limit goes. In the dashboard, in a status line inside every clamux session, and as `/clamux:status`.
+- **Ways to spend less of the limit**: a handoff that moves a long conversation into a fresh one, context profiles that load fewer MCP servers and plugins per group, warnings for files read twice, and long command output cut down.
+- **Diagrams of what was built**: `/clamux:diagram` draws the flow and architecture of what a session changed, in the terminal, and saves it with a Mermaid version.
 - **A typed SDK**: `ask()` a session something and get Claude's reply as plain text, or `watch()` every state change.
 - **An MCP server**, so Claude Code itself can start sessions and delegate work to them.
 - **Claude Code and Antigravity CLI** (`agy`), natively on macOS, Linux and Windows. No tmux needed.
@@ -58,6 +61,9 @@ Requires Node 20+ and the `claude` CLI (or `agy`) on your PATH. For the SDK, add
 |---|---|
 | `↑` `↓` / `j` `k` | select a session or a group |
 | `Enter` | attach to it; press `Ctrl-b` then `d` to detach and come back to the dashboard. On a group: fold or unfold it (remembered the next time the dashboard opens) |
+| `Tab` | switch between the sessions, [metrics and economy](#usage-limits-and-economy) tabs |
+| `h` | hand off the selected session to a fresh conversation (see [Handoff](#handoff)) |
+| `v` | show the diagrams of the selected session (`docs/diagrams/` in its folder, newest first): `↑` `↓` / `PgUp` `PgDn` scroll, `←` `→` pan wide ones, `f` full screen, `[` `]` older/newer |
 | `n` | new session: asks for a name, then opens a folder picker (`↑` `↓` move, `Enter`/`→` open a folder, `Enter` on "✓ use this folder" picks it, `←`/`Backspace` go up, type to filter, or type a path starting with `/` or `~`); while typing the name, `Tab` switches between `claude` and `agy` and `↑` `↓` pick the [account](#accounts) |
 | `u` | new session that continues an existing conversation: asks for a name, then a Claude session UUID (or an agy conversation id); it starts in the directory that conversation ran in |
 | `i` | send keys: every key (`Esc`, `Ctrl-c`, arrows...) goes to the selected session while the dashboard stays on screen; `Ctrl-b` then `d` stops, `Ctrl-b` `Ctrl-b` sends a literal `Ctrl-b` |
@@ -108,6 +114,58 @@ clamux account ls                  # every account and who it is logged in as
 
 A new account shares your default one's `settings.json`, `CLAUDE.md`, skills, agents, commands and plugins (as links, so changes show up in both) and starts with a copy of its user-scope MCP servers; pass `--no-share` for a clean one. To use a config directory you already have, pass it with `--dir`. A session started from inside another one (its agent calling `create_session` through MCP, or a script it runs) gets the caller's account unless an account or a group with one is given; pass `account: ""` for the default login. A session keeps its account when it is resumed, and `-s <session id>` looks the conversation up in that account. `clamux account rm` only unregisters an account: its directory, with its login and conversations, stays on disk. Accounts apply to Claude Code; agy has its own login.
 
+## Usage, limits and economy
+
+clamux reads Claude Code's own transcripts (`~/.claude/projects` and each account's) and what Claude Code reports to the status line of clamux sessions. Nothing leaves your machine. Costs are at API prices, which shows where the usage goes even on a subscription; the limits are the plan's own percentages.
+
+**In the dashboard**, `Tab` opens:
+
+- **metrics**: the 5-hour and weekly limits of each account (used, and projected to the reset at the current pace, with the time it runs out if it does), today's cost, tokens and cache use, cost per day, tokens by hour, the running sessions with their context and cost, cost by project, model and tool, a 7-day heatmap and the last active days. `←` `→` change the period (today, 7, 14, 30 days), `a` the account, `g` the group, `e` exports a CSV.
+- **economy**: what the cost is made of (fixed context, tool results, conversation, cache writes, output), the tool results that weigh most, and the optimizations below with an estimate of what each saves on your own history. `space` turns them on and off, `p` edits context profiles, `m` measures what each MCP server and plugin adds.
+
+**Inside a session**, clamux sessions get a status line (from the per-session `--settings`, so your own sessions are untouched; your own `statusLine` command still runs, above it):
+
+```
+clamux api · opus-5-5 · ctx ███████░░░ 65% · $7.41  │  5h 40% ↻2h00 · week 41%  │  today $31.20
+⇢ 130k in context: /clamux:handoff to continue lighter
+```
+
+`clamux setup` also installs a Claude Code plugin with `/clamux:status` (that card, with the other sessions), `/clamux:stats [--days N]`, `/clamux:diagram` and `/clamux:handoff`. From a terminal: `clamux stats [--days N] [-A account] [-g group] [--json]`, and the MCP tool `usage_summary`.
+
+### Handoff
+
+Every request re-reads the whole conversation, so a long one costs more on every turn. A handoff asks the session to write a short document (goal, decisions, files, state, next steps), then types `/clear` and starts the new conversation from it, under the same session name. You see the document before anything is cleared. The old conversation is kept (`~/.clamux/handoff/<name>/`).
+
+```sh
+clamux handoff api                   # shows the estimate and the document, then asks
+clamux handoff api --model sonnet    # and continue on another model
+clamux group set web --handoff-at 120k --handoff auto   # automatic: after a turn ends above 120k tokens
+clamux group set web --handoff-idle  # also when a large session sits idle >5 min (its cache has expired)
+```
+
+`h` in the dashboard, `/clamux:handoff` inside the session and the MCP tool `handoff_session` do the same. The default policy (`suggest`: only the status line hint) is set in the economy tab for sessions whose group sets none. An automatic handoff types into the session, so it only runs between turns.
+
+### Context profiles and effort
+
+Every MCP server's tool list, and every plugin's skills and commands, are re-read by every request. A group can load fewer of them, and run at a lower effort:
+
+```sh
+clamux group set docs --mcp github,linear        # only these MCP servers (--all-mcp: back to all)
+clamux group set docs --disable-plugin big@market # repeatable (--all-plugins: back to all)
+clamux group set docs --effort low               # passes --effort to claude (--no-effort removes it)
+clamux profile ls                                # what is configured; `profile measure` counts their tokens
+```
+
+They apply to new sessions and the next start or handoff.
+
+### Hooks that save tokens
+
+Set in the economy tab (or `economy` in `~/.clamux/config.json`), for clamux sessions only:
+
+- **Re-read warning** (on by default): when Claude reads a file it already read in the same conversation and the file has not changed, it is told the content is already in its context.
+- **Cut long Bash output** (off by default): output over 20k characters keeps its first and last 60 lines; the whole of it goes to a file under `~/.clamux/usage/full/` that Claude can grep.
+- **Automatic diagrams**: `clamux diagram auto on <session>` makes a turn that edited files end with a diagram of what it changed.
+
 ## CLI
 
 <p align="center"><img src="docs/images/cli.png" alt="clamux ls and clamux group ls output" width="760"></p>
@@ -126,10 +184,15 @@ A new account shares your default one's `settings.json`, `CLAUDE.md`, skills, ag
 | `clamux forget <name>` | delete a stopped session and its saved record |
 | `clamux group ls\|set\|rm\|move` | manage [groups](#groups) |
 | `clamux account ls\|add\|login\|rm` | manage Claude [accounts](#accounts) |
+| `clamux stats [--days N] [-A <account>] [-g <group>] [--json]` | usage limits, cost and where it goes ([more](#usage-limits-and-economy)) |
+| `clamux card` | the status card `/clamux:status` shows |
+| `clamux handoff <name> [--model <m>] [--yes]` | continue a session in a fresh conversation from a handoff document ([more](#handoff)) |
+| `clamux profile ls\|measure [-A <account>]` | MCP servers and plugins a session loads, and their size in tokens |
+| `clamux diagram auto on\|off [<name>]` | ask for a diagram at the end of each turn that edited files |
 | `clamux config [skip-permissions on\|off]` | [settings](#settings) for every session |
 | `clamux clean` | remove status files of sessions that are gone |
 | `clamux notify` | show a test desktop notification (and why it failed, if it did) |
-| `clamux setup [--remove]` | register the [MCP server](#mcp-server) and its skill with Claude Code and agy |
+| `clamux setup [--remove]` | register the [MCP server](#mcp-server), its skill and the Claude Code plugin with Claude Code, and agy |
 | `clamux mcp` | run the MCP server on stdio |
 
 ## SDK
@@ -194,9 +257,9 @@ npm install -g @renatex314/clamux
 clamux setup
 ```
 
-`clamux setup` registers the server for all your projects (`claude mcp add --scope user`) and installs a skill at `~/.claude/skills/clamux/` that tells Claude when and how to use the tools: the create/ask/kill workflow, parallel and long tasks, what each state means, and to show you permission and folder-trust prompts rather than approving them blindly. Restart Claude Code (or run `/mcp`) afterwards. `clamux setup --remove` undoes both. It is safe to run again after upgrading; it replaces the earlier registration and skill. When `agy` is on your PATH it is configured too.
+`clamux setup` registers the server for all your projects (`claude mcp add --scope user`), installs the clamux plugin (`/clamux:status`, `/clamux:stats`, `/clamux:diagram`, `/clamux:handoff`, from a local marketplace under `~/.clamux/plugin`) and a skill at `~/.claude/skills/clamux/` that tells Claude when and how to use the tools: the create/ask/kill workflow, parallel and long tasks, what each state means, and to show you permission and folder-trust prompts rather than approving them blindly. Restart Claude Code (or run `/mcp`) afterwards. `clamux setup --remove` undoes both. It is safe to run again after upgrading; it replaces the earlier registration and skill. When `agy` is on your PATH it is configured too.
 
-The registered command is `clamux mcp` when `clamux` is on your PATH, otherwise the absolute path of the install that ran `setup`. It only touches the user-scope MCP registration and `~/.claude/skills/clamux/`; your `settings.json` is not modified.
+The registered command is `clamux mcp` when `clamux` is on your PATH, otherwise the absolute path of the install that ran `setup`. It only touches the user-scope MCP registration, the `clamux` plugin and marketplace, and `~/.claude/skills/clamux/`; your `settings.json` is not modified otherwise. The plugin can also be installed straight from GitHub: `claude plugin marketplace add renatex314/clamux && claude plugin install clamux@clamux` (its commands then run `clamux` from your PATH).
 
 <details>
 <summary><b>Other clients and manual setup</b></summary>
@@ -222,6 +285,8 @@ Other clients: `{ "mcpServers": { "clamux": { "command": "npx", "args": ["-y", "
 | `read_screen` / `press_keys` | see the terminal and send keystrokes, e.g. to answer a permission prompt |
 | `kill_session` / `resume_session` / `forget_session` | stop (stays saved), continue the conversation later, delete for good |
 | `rename_session` | give a session a new name; a running one keeps running |
+| `usage_summary` | usage limits with their projection, cost by day, project, model and tool, and where the limit goes |
+| `handoff_session` | continue a session in a fresh conversation from a handoff document it writes (`model` to switch) |
 | `clone_session` | start a copy of a session (yourself included) with its conversation so far, to split work or try something without touching the original |
 
 Long waits don't fail: if a session is still working at the timeout, or stops on a permission prompt or the first-time folder-trust prompt, the tool returns its state and screen with a hint, and the caller continues with `wait_for_session` or `press_keys`. Errors are tool errors prefixed with the code (`NOT_FOUND`, `BUSY`, ...). Sessions keep running after the MCP server exits.
@@ -251,7 +316,7 @@ Everything clamux keeps lives in `~/.clamux`. Set `CLAMUX_HOME` to use another d
 
 ## How it works
 
-Status comes from lifecycle hooks. For Claude Code, they are loaded per session with `claude --settings ~/.clamux/settings.json` (`~/.claude/settings.json` is never touched). For Antigravity CLI (`agy`), they are registered under the `"clamux"` key in `~/.gemini/config/hooks.json` and only report status for sessions started through clamux (`CLAMUX_NAME` in the environment).
+Status comes from lifecycle hooks. For Claude Code, they are loaded per session with `claude --settings ~/.clamux/settings.json` (`~/.claude/settings.json` is never touched), which also sets the status line; a session whose group disables plugins gets a file of its own under `~/.clamux/run/settings/`. For Antigravity CLI (`agy`), they are registered under the `"clamux"` key in `~/.gemini/config/hooks.json` and only report status for sessions started through clamux (`CLAMUX_NAME` in the environment).
 
 Each session is a small detached host process (`clamux host <name>`) that owns the agent through a pseudo-terminal and keeps a virtual screen of what it draws. The host listens on a unix socket (a named pipe on Windows). `attach` connects your terminal to it (replaying the current screen first), `send` and `press` write input to it, and the host also keeps a plain-text copy of the screen in `~/.clamux/run/` so the dashboard preview and `peek` are cheap. Sessions keep running when you close the dashboard or your terminal.
 
@@ -297,6 +362,7 @@ On Windows, run `npm link` instead (or call `node dist\cli.js`). `node-pty` prov
 - `src/tui.tsx`, `src/dirpicker.tsx`: the Ink dashboard (loaded lazily so hooks start fast) and its folder picker
 - `src/cli.ts`: entry point and subcommands
 - `src/client.ts`, `src/index.ts`, `src/errors.ts`, `src/transcript.ts`: the SDK
+- `src/usage/`: usage metrics: `scan.ts` (incremental index of the transcripts), `pricing.ts`, `limits.ts` (limit snapshots and projection), `report.ts`, `statusline.ts`, `profile.ts` (MCP servers and plugins), `views.ts`/`lines.tsx` (dashboard tabs), `commands.ts`; `src/handoff.ts`, `src/policy.ts`: handoffs; `src/plugin.ts`: the Claude Code plugin `setup` installs
 - `src/mcp.ts`: the MCP server (`clamux mcp`); `src/setup.ts`, `src/skill.ts`: `clamux setup` and the skill it installs
 
 </details>

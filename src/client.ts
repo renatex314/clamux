@@ -6,13 +6,24 @@ import { lastAnswer } from "./transcript.js";
 import {
   accountEmail, accountMembers, addAccount, capturePane, cleanStale, createSession, fetchScreen, forgetSession,
   cloneSession, groupMembers, killSession, liveSessions, moveSession, pressKeys, readAccounts, readGroups, removeAccount, removeGroup, renameSession,
-  resumeSession, sendPrompt, setGroup, type Agent, type Group, type Result,
+  resumeSession, sendPrompt, setGroup, type Agent, type ContextProfile, type Group, type HandoffPolicy, type Result,
 } from "./sessions.js";
+import type { Report } from "./usage/report.js";
 
 /** A snapshot of one session. */
 export type Session = Row;
 export type SessionState = DisplayState;
-export type { Agent, Group };
+export type { Agent, ContextProfile, Group, HandoffPolicy, Report };
+
+/** Which part of the usage history a report covers. */
+export interface UsageOptions {
+  /** Days back from today (1 = today only, the default). */
+  days?: number;
+  /** Only this account's conversations ("default" for the default login). */
+  account?: string;
+  /** Only conversations of this group's sessions. */
+  group?: string;
+}
 
 /** A group and the sessions in it. */
 export interface GroupInfo extends Group {
@@ -27,6 +38,12 @@ export interface GroupSettings {
   agent?: Agent | "gemini" | null;
   args?: string[] | null;
   account?: string | null;
+  /** Reasoning effort for Claude Code sessions: low, medium, high, xhigh or max. */
+  effort?: string | null;
+  /** When to hand long conversations over to fresh ones (merged into the current policy). */
+  handoff?: HandoffPolicy | null;
+  /** Which MCP servers and plugins the sessions load (merged into the current profile). */
+  profile?: ContextProfile | null;
 }
 
 /** A Claude Code account: a config directory with its own login and conversations. */
@@ -357,6 +374,28 @@ export class Clamux {
   /** Puts a session in a group, or takes it out of its group with `null`. */
   moveToGroup(name: string, group: string | null): void {
     unwrap(moveSession(name, group));
+  }
+
+  /**
+   * Usage of every Claude Code conversation on this machine (clamux sessions or not): limits, cost per day, project,
+   * model and tool, and where the limit goes. Costs are API list prices; on a subscription they show proportions.
+   */
+  async usage(opts: UsageOptions = {}): Promise<Report> {
+    const { buildReport } = await import("./usage/report.js");
+    return buildReport({ period: opts.days ?? 1, account: opts.account ?? null, group: opts.group ?? null });
+  }
+
+  /**
+   * Continues a long conversation in a fresh one: the session writes a handoff document, its conversation is cleared,
+   * and the new one starts from the document (same session name). `model` switches model afterwards.
+   */
+  async handoff(name: string, opts: { model?: string } = {}): Promise<{ generation: number; document: string }> {
+    const { prepareHandoff, finishHandoff } = await import("./handoff.js");
+    const prep = await prepareHandoff(name);
+    if (!prep.ok) throw new ClamuxError(prep.code, prep.error);
+    const fin = await finishHandoff(name, opts);
+    if (!fin.ok) throw new ClamuxError(fin.code, fin.error);
+    return { generation: fin.gen, document: prep.doc };
   }
 
   private require(name: string): Session {
