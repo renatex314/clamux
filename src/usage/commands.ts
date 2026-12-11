@@ -178,7 +178,7 @@ export async function runHandoff(args: string[]): Promise<void> {
   const model = values.model ?? policy.model;
   const fin = await finishHandoff(name, { model });
   if (!fin.ok) die(fin.error);
-  console.log(`handoff done: '${name}' is on generation ${fin.gen}${model ? `, now on ${model}` : ""}. The previous conversation is kept (${prep.file}).`);
+  console.log(`handoff done: '${name}' is on generation ${fin.gen}${model ? `, now on ${model}` : ""}. It is now saying where it picks up. The previous conversation is kept (${prep.file}).`);
 }
 
 export function runDiagram(args: string[]): void {

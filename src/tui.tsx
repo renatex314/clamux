@@ -508,7 +508,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
         const model = mode.model;
         setMode({ ...mode, phase: "clearing" });
         void finishHandoff(name, { model: model ?? undefined }).then((r) => {
-          toList(r.ok ? `handoff done: '${name}' continues on generation ${r.gen}${model ? ` with ${model}` : ""} - the old conversation is kept` : r.error);
+          toList(r.ok ? `handoff done: '${name}' continues on generation ${r.gen}${model ? ` with ${model}` : ""} and is saying where it picks up - the old conversation is kept` : r.error);
           refresh();
         });
       }

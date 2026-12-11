@@ -57,6 +57,17 @@ export function handoffContext(name: string, gen: number, doc: string): string {
   ].join("\n");
 }
 
+/**
+ * The first prompt of the new conversation. Without it the screen only shows a cleared session (the document is
+ * context the user does not see), which looks like the handoff did nothing; this makes the new conversation say
+ * where it picks up.
+ */
+export const RESUME_PROMPT = [
+  "[clamux handoff] You continue from the handoff document in your context.",
+  "In at most 5 short lines, in the language the user writes in, tell the user where the work stands and what the next step is.",
+  "Do not start on it, and do not read files for this: wait for the user.",
+].join(" ");
+
 export function handoffPrompt(file: string): string {
   return [
     "[clamux handoff] This conversation will continue in a fresh one that starts from a document you write now.",
@@ -116,7 +127,7 @@ export async function prepareHandoff(name: string, timeoutMs = 10 * 60_000): Pro
 }
 
 /** Step 2: clears the conversation; the SessionStart hook hands the document to the new one. */
-export async function finishHandoff(name: string, opts: { model?: string; timeoutMs?: number } = {}): Promise<{ ok: true; gen: number } | Extract<Result, { ok: false }>> {
+export async function finishHandoff(name: string, opts: { model?: string; timeoutMs?: number; resume?: boolean } = {}): Promise<{ ok: true; gen: number } | Extract<Result, { ok: false }>> {
   const no = (code: Parameters<typeof fail>[0], msg: string) => fail(code, msg) as Extract<Result, { ok: false }>;
   const gen = generation(name);
   const file = docFile(name, gen);
@@ -140,6 +151,11 @@ export async function finishHandoff(name: string, opts: { model?: string; timeou
     const m = await sendPrompt(name, `/model ${opts.model}`);
     if (!m.ok) return m as Extract<Result, { ok: false }>;
   }
+  if (opts.resume !== false) {
+    await sleep(500);
+    const r = await sendPrompt(name, RESUME_PROMPT);
+    if (!r.ok) return r as Extract<Result, { ok: false }>;
+  }
   return { ok: true, gen: gen + 1 };
 }
 
@@ -147,7 +163,7 @@ export async function finishHandoff(name: string, opts: { model?: string; timeou
  * Called by the SessionStart hook. When a handoff is pending for this session, records it and returns the context
  * for the new conversation; otherwise null. Never throws.
  */
-export function consumePending(name: string, newSessionId: string | null): string | null {
+export function consumePending(name: string, newSessionId: string | null): { context: string; doc: string; gen: number } | null {
   try {
     const raw = fs.readFileSync(pendingFile(name), "utf8");
     const p = JSON.parse(raw) as Pending;
@@ -159,7 +175,7 @@ export function consumePending(name: string, newSessionId: string | null): strin
     hist.push({ gen: p.gen - 1, doc: p.doc, sessionId: p.from, transcriptPath: saved?.transcriptPath ?? null, at: p.at, ctx: readLive(name)?.ctx ?? 0 });
     atomicWrite(historyFile(name), JSON.stringify(hist, null, 2));
     updateSaved(name, { generation: p.gen, ...(newSessionId ? { sessionId: newSessionId } : {}) });
-    return handoffContext(name, p.gen, doc);
+    return { context: handoffContext(name, p.gen, doc), doc: p.doc, gen: p.gen };
   } catch {
     return null;
   }

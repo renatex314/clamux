@@ -52,7 +52,9 @@ handoff cost: the document's output ~3k), weights cache reads 0.1, writes 1.25, 
 2. The user sees the document (CLI, dashboard) and confirms. `--auto` (the host's watcher) does not ask.
 3. `finishHandoff`: writes `pending.json`, types `/clear`. The SessionStart hook (`source: "clear"`) consumes the
    pending file, records the history, moves the saved record to the new conversation id and generation, and returns
-   the document as `additionalContext`. Then `/model <m>` if asked.
+   the document as `additionalContext`, with a `systemMessage` the user sees. Then `/model <m>` if asked, and a
+   first prompt (`RESUME_PROMPT`) asking the new conversation to say in a few lines where it picks up: without it the
+   screen shows only a cleared session, which looks like the handoff did nothing.
 
 From inside the session (`/clamux:handoff`) the command spawns a detached `clamux handoff <name> --yes --wait-idle`
 that starts once the current turn ends.

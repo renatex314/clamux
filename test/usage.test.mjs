@@ -278,6 +278,7 @@ describe("usage", () => {
       assert.match(r.document, /## Goal/);
       // The SessionStart hook of the new conversation answered with the document.
       const out = JSON.parse(fs.readFileSync(path.join(tmp, "clear-ho.json"), "utf8"));
+      assert.match(out.systemMessage, /clamux handoff: this conversation continues 'ho'/);
       const ctx = out.hookSpecificOutput.additionalContext;
       assert.match(ctx, /\[clamux handoff\]/);
       assert.match(ctx, /finish the fake task/);
@@ -287,6 +288,9 @@ describe("usage", () => {
       assert.equal(hist[0].sessionId, "fake-1");
       await sleep(500);
       assert.match(await cx.screen("ho"), /model set to sonnet/);
+      // The new conversation is asked to say where it picks up, so the handoff is visible on screen.
+      await cx.waitForIdle("ho", { timeoutMs: 10000 });
+      assert.match((await cx.screen("ho")).replace(/\r?\n/g, ""), /answer: \[clamux handoff\] You continue from the handoff document/);
       // The saved record follows the new conversation, so a resume continues it.
       const saved = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/saved/ho.json"), "utf8"));
       assert.match(saved.sessionId, /^fake-clear-/);
