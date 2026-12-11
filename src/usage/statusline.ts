@@ -141,7 +141,8 @@ export function renderStatusLine(live: Live, color: boolean, now: number): strin
   if (sum && sum.day === dayKey) l1.push(`today ${fmtUsd(sum.todayCost)}`);
   if (!sum || now - sum.t > 120_000 || sum.day !== dayKey) refreshInBackground(now);
 
-  const rows = snapshot(liveSessions()).filter((r) => r.live);
+  // Only this session's group (ungrouped sessions see the other ungrouped ones).
+  const rows = snapshot(liveSessions()).filter((r) => r.live && r.group === live.group);
   const col: Record<string, (s: string) => string> = { working: paint.yellow, waiting: paint.red, idle: paint.green, "stale?": paint.magenta };
   const fleet = rows.map((r) => {
     const c = r.unread ? paint.green : col[r.state] ?? paint.dim;

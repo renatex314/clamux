@@ -178,6 +178,31 @@ describe("usage", () => {
     assert.match(card.stdout, /5h window/);
   });
 
+  test("status line: lists only the sessions of the current session's group", () => {
+    const home = path.join(tmp, ".clamux");
+    const fake = { a1: "alpha", a2: "alpha", b1: "beta", u1: null };
+    fs.mkdirSync(path.join(home, "run"), { recursive: true });
+    fs.mkdirSync(path.join(home, "saved"), { recursive: true });
+    for (const [n, group] of Object.entries(fake)) {
+      fs.writeFileSync(path.join(home, "run", `${n}.json`), JSON.stringify({ pid: process.pid, endpoint: "x", cwd: tmp, startedAt: Date.now() }));
+      fs.writeFileSync(path.join(home, "saved", `${n}.json`), JSON.stringify({ cwd: tmp, claudeArgs: [], notify: false, sessionId: null, transcriptPath: null, group, savedAt: Date.now() }));
+    }
+    try {
+      const plain = (name) => run(["statusline"], { input: "{}", env: { CLAMUX_NAME: name } }).stdout.replace(/\x1b\[[0-9;]*m/g, ""); // eslint-disable-line no-control-regex
+      const a = plain("a1");
+      assert.match(a, /sessions .*a1.*a2/);
+      assert.doesNotMatch(a, /b1|u1/);
+      // Alone in its group: no sessions line at all.
+      assert.doesNotMatch(plain("b1"), /sessions /);
+    } finally {
+      for (const n of Object.keys(fake)) {
+        fs.rmSync(path.join(home, "run", `${n}.json`), { force: true });
+        fs.rmSync(path.join(home, "saved", `${n}.json`), { force: true });
+        fs.rmSync(path.join(home, "usage", "live", `${n}.json`), { force: true });
+      }
+    }
+  });
+
   test("status line: outside clamux it prints nothing of its own", () => {
     const r = run(["statusline"], { input: "{}" });
     assert.equal(r.status, 0);
