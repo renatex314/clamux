@@ -243,6 +243,60 @@ describe("usage", () => {
     await cx.kill("dg");
   });
 
+  test("hook: a turn that leaves background tasks running stays working until they report back", () => {
+    const tr = path.join(tmp, "bg-transcript.jsonl");
+    fs.writeFileSync(tr, JSON.stringify({ type: "user", message: { role: "user", content: "build it" } }) + "\n");
+    const st = () => JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/status/bgx.json"), "utf8"));
+    const ev = (e, extra = {}) => hook("bgx", { hook_event_name: e, session_id: "b1", transcript_path: tr, ...extra });
+    const notify = (task, tu, status) => fs.appendFileSync(tr, JSON.stringify({ type: "user", origin: { kind: "task-notification" },
+      message: { role: "user", content: `<task-notification>\n<task-id>${task}</task-id>\n<tool-use-id>${tu}</tool-use-id>\n<status>${status}</status>\n<summary>done</summary>\n</task-notification>` } }) + "\n");
+
+    ev("SessionStart", { source: "startup" });
+    ev("UserPromptSubmit");
+    // A foreground call does not count.
+    ev("PostToolUse", { tool_name: "Bash", tool_use_id: "tu0", tool_input: { command: "ls" }, tool_response: { stdout: "x" } });
+    ev("PostToolUse", { tool_name: "Bash", tool_use_id: "tu1", tool_input: { command: "npm run build", run_in_background: true },
+      tool_response: { stdout: "", backgroundTaskId: "bt1" } });
+    ev("PostToolUse", { tool_name: "Agent", tool_use_id: "tu2", tool_input: { prompt: "x", run_in_background: true },
+      tool_response: "Async agent launched with ID: ag2" });
+    assert.equal(st().bg.length, 2);
+    ev("Stop");
+    assert.equal(st().state, "working", "the turn ended, the tasks did not");
+    assert.equal(st().tool, "background (2)");
+
+    // One reports back: the turn it starts ends with the other still running.
+    notify("bt1", "tu1", "completed");
+    ev("Stop");
+    assert.equal(st().state, "working");
+    assert.deepEqual(st().bg.map((t) => t.task), ["ag2"]);
+    // A progress event is not the end.
+    notify("ag2", "tu2", "running");
+    ev("Stop");
+    assert.equal(st().state, "working");
+    notify("ag2", "tu2", "completed");
+    ev("Stop");
+    assert.equal(st().state, "idle");
+    assert.equal(st().bg.length, 0);
+
+    // TaskStop ends a task even without a notification.
+    ev("UserPromptSubmit");
+    ev("PostToolUse", { tool_name: "PowerShell", tool_use_id: "tu3", tool_input: { command: "x", run_in_background: true },
+      tool_response: { backgroundTaskId: "bt3" } });
+    ev("PostToolUse", { tool_name: "TaskStop", tool_use_id: "tu4", tool_input: { task_id: "bt3" }, tool_response: {} });
+    ev("Stop");
+    assert.equal(st().state, "idle");
+
+    // A new conversation forgets the tasks of the old one; so does a missing transcript.
+    ev("UserPromptSubmit");
+    ev("PostToolUse", { tool_name: "Bash", tool_use_id: "tu5", tool_input: { command: "x", run_in_background: true }, tool_response: { backgroundTaskId: "bt5" } });
+    ev("SessionStart", { source: "clear" });
+    assert.equal(st().bg.length, 0);
+    ev("UserPromptSubmit");
+    ev("PostToolUse", { tool_name: "Bash", tool_use_id: "tu6", tool_input: { command: "x", run_in_background: true }, tool_response: { backgroundTaskId: "bt6" } });
+    hook("bgx", { hook_event_name: "Stop", session_id: "b1", transcript_path: path.join(tmp, "missing.jsonl") });
+    assert.equal(st().state, "idle");
+  });
+
   test("group effort and context profile reach the claude command line", async () => {
     fs.writeFileSync(path.join(tmp, ".claude.json"), JSON.stringify({ mcpServers: { alpha: { command: "alpha-mcp" }, beta: { command: "beta-mcp" } } }));
     const g = run(["group", "set", "lean", "--dir", tmp, "--effort", "low", "--mcp", "alpha", "--disable-plugin", "big@market", "--handoff-at", "90k"]);
