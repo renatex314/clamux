@@ -322,6 +322,55 @@ describe("usage", () => {
     assert.equal(st().state, "idle");
   });
 
+  test("hook: scheduled jobs are tracked, survive /clear and reach the conversation a handoff starts", () => {
+    const st = () => JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/status/jobx.json"), "utf8"));
+    const ev = (e, extra = {}) => hook("jobx", { hook_event_name: e, session_id: "j1", ...extra });
+    ev("SessionStart", { source: "startup" });
+    ev("UserPromptSubmit");
+    ev("PostToolUse", { tool_name: "CronCreate", tool_use_id: "c1", tool_input: { cron: "*/10 * * * *", prompt: "check the deploy", recurring: true },
+      tool_response: "Scheduled recurring job 23142c27 (Every 10 minutes). Next run: Dec 11 10:43am. Session-only (not written to disk, dies when Claude exits)." });
+    ev("PostToolUse", { tool_name: "CronCreate", tool_use_id: "c2", tool_input: { cron: "0 9 * * *", prompt: "x".repeat(500) },
+      tool_response: { id: "aa11bb22" } });
+    ev("PostToolUse", { tool_name: "ScheduleWakeup", tool_use_id: "w1", tool_input: { delaySeconds: 1200, prompt: "/loop babysit", reason: "r" } });
+    ev("PostToolUse", { tool_name: "ScheduleWakeup", tool_use_id: "w2", tool_input: { delaySeconds: 1800, prompt: "/loop babysit", reason: "r" } });
+    assert.deepEqual(st().jobs.map((j) => [j.kind, j.id]), [["cron", "23142c27"], ["cron", "aa11bb22"], ["wakeup", null]]);
+    assert.equal(st().jobs[0].schedule, "*/10 * * * *");
+    assert.equal(st().jobs[1].prompt.length, 200);
+    assert.equal(st().jobs[2].due - st().jobs[2].at, 1800, "a new wakeup replaces the pending one");
+    ev("PostToolUse", { tool_name: "CronDelete", tool_use_id: "d1", tool_input: { id: "aa11bb22" }, tool_response: "Cancelled" });
+    ev("Stop");
+    assert.equal(st().state, "idle", "a scheduled job does not keep the session working");
+    assert.deepEqual(st().jobs.map((j) => j.id), ["23142c27", null]);
+
+    // A handoff: /clear ends the conversation (SessionEnd "clear") and starts one; the jobs stay, and the new
+    // conversation is told about them.
+    const doc = path.join(tmp, ".clamux/handoff/jobx/1.md");
+    fs.mkdirSync(path.dirname(doc), { recursive: true });
+    fs.writeFileSync(doc, "## Goal\nwatch the deploy\n");
+    fs.writeFileSync(path.join(tmp, ".clamux/handoff/jobx/pending.json"), JSON.stringify({ doc, gen: 2, from: "j1", at: Date.now() }));
+    ev("SessionEnd", { reason: "clear" });
+    const out = hook("jobx", { hook_event_name: "SessionStart", session_id: "j2", source: "clear" });
+    const ctx = out.hookSpecificOutput.additionalContext;
+    assert.match(ctx, /watch the deploy/);
+    assert.match(ctx, /Scheduled jobs still running/);
+    assert.match(ctx, /cron 23142c27 "\*\/10 \* \* \* \*" recurring: "check the deploy"/);
+    assert.match(ctx, /\/loop wakeup at .*"\/loop babysit"/);
+    assert.equal(st().jobs.length, 2);
+
+    // ScheduleWakeup stop ends the loop; leaving Claude Code or a new process forgets everything.
+    ev("PostToolUse", { tool_name: "ScheduleWakeup", tool_use_id: "w3", tool_input: { stop: true } });
+    assert.deepEqual(st().jobs.map((j) => j.id), ["23142c27"]);
+    ev("SessionEnd", { reason: "prompt_input_exit" });
+    assert.equal(st().jobs.length, 0);
+    ev("PostToolUse", { tool_name: "CronCreate", tool_use_id: "c3", tool_input: { cron: "* * * * *", prompt: "p" }, tool_response: "Scheduled recurring job 0f0f0f0f" });
+    ev("SessionStart", { source: "startup" });
+    assert.equal(st().jobs.length, 0);
+    // Without jobs the context says nothing about them.
+    fs.writeFileSync(path.join(tmp, ".clamux/handoff/jobx/pending.json"), JSON.stringify({ doc, gen: 3, from: "j2", at: Date.now() }));
+    const out2 = hook("jobx", { hook_event_name: "SessionStart", session_id: "j3", source: "clear" });
+    assert.doesNotMatch(out2.hookSpecificOutput.additionalContext, /Scheduled jobs/);
+  });
+
   test("group effort and context profile reach the claude command line", async () => {
     fs.writeFileSync(path.join(tmp, ".claude.json"), JSON.stringify({ mcpServers: { alpha: { command: "alpha-mcp" }, beta: { command: "beta-mcp" } } }));
     const g = run(["group", "set", "lean", "--dir", tmp, "--effort", "low", "--mcp", "alpha", "--disable-plugin", "big@market", "--handoff-at", "90k"]);
