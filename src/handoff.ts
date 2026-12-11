@@ -24,6 +24,27 @@ const pendingFile = (name: string) => path.join(dirOf(name), "pending.json");
 const historyFile = (name: string) => path.join(dirOf(name), "history.json");
 export const docFile = (name: string, gen: number) => path.join(dirOf(name), `${gen}.md`);
 
+const runningFile = (name: string) => path.join(dirOf(name), "running");
+/** A handoff marked running for longer than this was abandoned (a closed dashboard, a killed process). */
+const RUNNING_MAX_MS = 15 * 60_000;
+
+/**
+ * Whether a handoff of the session is under way (from the document request to the resume prompt). The turn that
+ * writes the document ends with the old, large context: without this mark it would set off a second handoff.
+ */
+export function handoffRunning(name: string): boolean {
+  try {
+    return Date.now() - fs.statSync(runningFile(name)).mtimeMs < RUNNING_MAX_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** Ends the running mark: after a handoff, or when the person keeps the conversation after reading the document. */
+export function endHandoff(name: string): void {
+  fs.rmSync(runningFile(name), { force: true });
+}
+
 export interface Pending { doc: string; gen: number; from: string | null; at: number; model?: string }
 export interface HandoffRecord { gen: number; doc: string; sessionId: string | null; transcriptPath: string | null; at: number; ctx: number }
 
@@ -107,27 +128,38 @@ export async function prepareHandoff(name: string, timeoutMs = 10 * 60_000): Pro
   const row = describe(name, liveSessions());
   if (row.agent !== "claude") return no("INVALID", "handoff works with Claude Code sessions");
   if (row.state !== "idle") return no("BUSY", `'${name}' is ${row.state}; a handoff happens between turns`);
+  if (handoffRunning(name)) return no("BUSY", `a handoff of '${name}' is already under way`);
   const gen = generation(name);
   const file = docFile(name, gen);
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(runningFile(name), String(process.pid));
+  const failed = (r: Extract<Result, { ok: false }>) => (endHandoff(name), r);
   fs.rmSync(file, { force: true });
   const t0 = Date.now() / 1000;
   const sent = await sendPrompt(name, handoffPrompt(file));
-  if (!sent.ok) return sent as Extract<Result, { ok: false }>;
+  if (!sent.ok) return failed(sent as Extract<Result, { ok: false }>);
   const done = await waitTurn(name, t0, timeoutMs);
-  if (!done.ok) return done as Extract<Result, { ok: false }>;
+  if (!done.ok) return failed(done as Extract<Result, { ok: false }>);
   let doc = "";
   try {
     doc = fs.readFileSync(file, "utf8");
   } catch {
     // checked below
   }
-  if (doc.trim().length < 40) return no("HOST_FAILED", `'${name}' did not write the handoff document (${file})`);
+  if (doc.trim().length < 40) return failed(no("HOST_FAILED", `'${name}' did not write the handoff document (${file})`));
   return { ok: true, doc, file, gen, ctx: readLive(name)?.ctx ?? 0 };
 }
 
 /** Step 2: clears the conversation; the SessionStart hook hands the document to the new one. */
 export async function finishHandoff(name: string, opts: { model?: string; timeoutMs?: number; resume?: boolean } = {}): Promise<{ ok: true; gen: number } | Extract<Result, { ok: false }>> {
+  try {
+    return await clearAndResume(name, opts);
+  } finally {
+    endHandoff(name);
+  }
+}
+
+async function clearAndResume(name: string, opts: { model?: string; timeoutMs?: number; resume?: boolean }): Promise<{ ok: true; gen: number } | Extract<Result, { ok: false }>> {
   const no = (code: Parameters<typeof fail>[0], msg: string) => fail(code, msg) as Extract<Result, { ok: false }>;
   const gen = generation(name);
   const file = docFile(name, gen);

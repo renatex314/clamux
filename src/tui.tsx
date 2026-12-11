@@ -19,7 +19,7 @@ import { dayKey } from "./usage/scan.js";
 import { saveSummary } from "./usage/commands.js";
 import { readSummary } from "./usage/statusline.js";
 import { installedPlugins, mcpServers, measureProfile, readMeasure, saveMeasure, type Measured } from "./usage/profile.js";
-import { estimateHandoff, finishHandoff, prepareHandoff } from "./handoff.js";
+import { endHandoff, estimateHandoff, finishHandoff, prepareHandoff } from "./handoff.js";
 import {
   PERIODS, TABS, diagramLines, economyLines, handoffLines, metricsLines, optimizations, profileLines, tabBar, type ProfileItem, type Tab,
 } from "./usage/views.js";
@@ -503,7 +503,10 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
       return;
     }
     if (mode.phase === "review") {
-      if (ch === "n" || key.escape) return toList(`kept the conversation; the document stays in ~/.clamux/handoff/${name}`);
+      if (ch === "n" || key.escape) {
+        endHandoff(name);
+        return toList(`kept the conversation; the document stays in ~/.clamux/handoff/${name}`);
+      }
       if (ch === "y" || ch === "h") {
         const model = mode.model;
         setMode({ ...mode, phase: "clearing" });
