@@ -15,7 +15,7 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 
 [Quick start](#quick-start) · [Dashboard](#dashboard) · [Groups](#groups) · [Accounts](#accounts) · [Pipelines](#pipelines) · [CLI](#cli) · [SDK](#sdk) · [MCP server](#mcp-server)
 
-<img src="docs/images/dashboard.png" alt="The clamux dashboard: sessions grouped into backend and frontend, one working, one waiting for input, with a live preview of the selected session" width="900">
+<img src="docs/images/dashboard.png" alt="The clamux dashboard: the sessions, metrics, economy and pipeline tabs; sessions grouped into backend and frontend, one working, one waiting for permission, with a live preview of the selected session" width="900">
 
 </div>
 
@@ -172,6 +172,8 @@ Set in the economy tab (or `economy` in `~/.clamux/config.json`), for clamux ses
 ## Pipelines
 
 A pipeline takes a task through a series of stages: agents that do the work, commands that check it, agents that review it, and you. Each task gets its own git worktree and branch (`pipeline/<task>`), so several run at once without touching your working copy. When you approve, the branch is merged into its base branch with a fast-forward. Nothing is pushed.
+
+<p align="center"><img src="docs/images/pipeline.png" alt="The pipeline tab: three tasks in payments-api, two waiting for approval after implement, checks and review passed, one still being implemented" width="900"></p>
 
 ```bash
 clamux pipeline new trust-preaccept --goal "Pre-accept the folder-trust prompt for allowlisted dirs" \
