@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/logo.svg" alt="clamux logo: a wormhole seen from the side" width="128">
+
 # clamux
 
 **Run a fleet of Claude Code sessions from one terminal, and drive them from your own code.**

@@ -14,6 +14,7 @@ import { defaultClaudeDir } from "./accounts.js";
 import { fmtLeft, fmtPct, fmtTok, fmtUsd } from "./usage/format.js";
 import { limitAccounts, limitStatus, type Live } from "./usage/limits.js";
 import { Lines, type Line } from "./usage/lines.js";
+import { LOGO, LOGO_HEIGHT, LOGO_WIDTH, WORDMARK } from "./logo.js";
 import { buildReport, type Report } from "./usage/report.js";
 import { dayKey } from "./usage/scan.js";
 import { saveSummary } from "./usage/commands.js";
@@ -788,7 +789,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
       ) : (
         <Box height={bodyH} flexShrink={0} overflow="hidden">
           <Box flexDirection="column" width={leftW} flexShrink={0} borderStyle="round" borderColor="gray" paddingX={1} overflow="hidden">
-            {items.length === 0 && <Text dimColor>No sessions. Press n to create one, g for a group.</Text>}
+            {items.length === 0 && <Empty width={leftW - 4} height={bodyH - 2} />}
             {items.slice(top, top + listH).map((it, i) => {
               const on = top + i === idx;
               if (it.kind === "label") return <Box key="label" height={1} flexShrink={0}><Text dimColor wrap="truncate-end">  ─ {it.text} ─</Text></Box>;
@@ -995,4 +996,24 @@ export async function runTui(): Promise<void> {
     if (!action) return;
     await attachSession((action as Action).attach);
   }
+}
+
+/** The empty session list: the logo, centered, when there is room for it, and how to start. */
+function Empty({ width, height }: { width: number; height: number }) {
+  const hint = <Text dimColor>No sessions. Press n to create one, g for a group.</Text>;
+  if (width < LOGO_WIDTH || height < LOGO_HEIGHT + 4) return hint;
+  return (
+    <Box flexDirection="column" alignItems="center" justifyContent="center" height={height}>
+      <Box flexDirection="column" marginBottom={1}>
+        {LOGO.map((row, y) => (
+          <Text key={y}>
+            {row.map((c, x) => (c.fg ? <Text key={x} color={c.fg} backgroundColor={c.bg}>{c.ch}</Text> : " "))}
+          </Text>
+        ))}
+      </Box>
+      <Text bold>{WORDMARK.map((l, i) => <Text key={i} color={l.color}>{l.ch}</Text>)}</Text>
+      <Text dimColor>No sessions yet.</Text>
+      <Text dimColor>Press n to create one, g for a group.</Text>
+    </Box>
+  );
 }
