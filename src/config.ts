@@ -5,7 +5,7 @@ import { HOME_DIR } from "./paths.js";
 
 /** Settings that apply to every session. */
 export interface Config {
-  /** Start every Claude Code session with --dangerously-skip-permissions (agy sessions always skip them). */
+  /** Skip tool approval prompts at launch. Codex retains its sandbox policy. */
   skipPermissions?: boolean;
   /** Hooks that keep sessions from spending their limit on avoidable context (see hook.ts). */
   economy?: Economy;

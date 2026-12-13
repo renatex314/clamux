@@ -1,6 +1,6 @@
 {
   "name": "@renatex314/clamux",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Dashboard, CLI and SDK to run Claude Code, Codex and Antigravity CLI sessions with live working/idle status (macOS, Linux, Windows)",
   "type": "module",
   "bin": {

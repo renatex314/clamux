@@ -130,7 +130,6 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
   const agentCmd = cfg.agent ?? "claude";
   let agentArgs = cfg.claudeArgs;
   if (agentCmd === "claude") agentArgs = ["--settings", cfg.settings ?? settingsPath, ...agentArgs];
-  if (isAgy && !agentArgs.includes("--dangerously-skip-permissions")) agentArgs = ["--dangerously-skip-permissions", ...agentArgs];
   const resolved = resolveCommand(agentCmd, agentArgs, cfg.cwd);
   if (!resolved) {
     const label = { claude: "Claude Code", codex: "Codex CLI", agy: "Antigravity CLI" };

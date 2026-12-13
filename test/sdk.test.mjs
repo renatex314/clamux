@@ -397,6 +397,45 @@ describe("Clamux SDK", () => {
     cx.forget("k");
   });
 
+  for (const agent of ["codex", "agy"]) {
+    test(`skip-permissions follows the current setting on ${agent} launch and resume`, async () => {
+      const name = "skip-" + agent;
+      const flag = agent === "codex" ? "--ask-for-approval never" : "--dangerously-skip-permissions";
+      const config = value => execFileSync(process.execPath, [process.env.CLAMUX_CLI, "config", "skip-permissions", value]);
+      const wait = { timeoutMs: 8000 };
+      try {
+        config("on");
+        await cx.create(name, { agent, dir: tmp, args: ["--model", "example"] });
+        await cx.waitForIdle(name, wait);
+        assert.ok((await cx.screen(name)).includes(flag + " --model example"));
+        const { session } = await cx.ask(name, "hello", wait);
+        await cx.kill(name);
+        assert.equal((await cx.resume(name)).resumed, true);
+        await cx.waitForIdle(name, wait);
+        const screen = await cx.screen(name);
+        assert.ok(screen.includes(session.sessionId));
+        assert.equal(screen.split(flag).length, 2);
+        await cx.kill(name);
+        config("off");
+        await cx.resume(name);
+        await cx.waitForIdle(name, wait);
+        assert.ok(!(await cx.screen(name)).includes(flag));
+        await cx.kill(name);
+        cx.forget(name);
+
+        config("on");
+        const args = agent === "codex" ? ["-a", "on-request"] : [flag];
+        await cx.create(name, { agent, dir: tmp, args });
+        await cx.waitForIdle(name, wait);
+        assert.ok((await cx.screen(name)).includes("args=" + args.join(" ")));
+        await cx.kill(name);
+        cx.forget(name);
+      } finally {
+        config("off");
+      }
+    });
+  }
+
   test("accounts run Claude Code with their own config directory, sharing the default one's settings", async () => {
     const def = process.env.CLAUDE_CONFIG_DIR || path.join(tmp, ".claude");
     process.env.CLAUDE_CONFIG_DIR = def;
@@ -868,7 +907,7 @@ describe("Clamux SDK", () => {
     assert.equal(res.resumed, true);
     assert.equal(res.session.agent, "agy");
     await cx.waitForIdle("g", { timeoutMs: 8000 });
-    assert.match(await cx.screen("g"), /agy-ready args=--dangerously-skip-permissions --conversation agy-conv-1/);
+    assert.match(await cx.screen("g"), /agy-ready args=--conversation agy-conv-1/);
     await cx.kill("g");
     cx.forget("g");
   });
