@@ -13,6 +13,7 @@ const ALT_SCREEN_ON = "\x1b[?1049h";
  * they would garble the dashboard or the shell after detaching.
  */
 const RESTORE_TERMINAL =
+  "\x1b[=0;1u" + // clear keyboard flags before leaving the alternate screen (each screen has its own flags)
   "\x1b[?1049l\x1b[?25h" + // main screen, cursor visible
   "\x1b[=0;1u\x1b[>4;0m" + // kitty keyboard flags off, modifyOtherKeys off
   "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?2031l" + // mouse, focus, paste, theme reports

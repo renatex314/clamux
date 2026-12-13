@@ -20,6 +20,25 @@ function hook(event, extra = {}) {
 function log(type, payload) {
   fs.appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + "\n");
 }
+if (process.env.FAKE_CODEX_KEYS) {
+  process.stdin.setRawMode(true);
+  // Main and alternate screens have separate flags. Split the alternate push
+  // across writes, as can happen on the way from the PTY to the host.
+  process.stdout.write("\x1b[>7u\x1b[?1049h\x1b[>5");
+  await new Promise(resolve => setTimeout(resolve, 40));
+  process.stdout.write("u\x1b[>1u\x1b[<u\x1b[?1003h\x1b[?1006h");
+  console.log("select this text");
+  hook("SessionStart");
+  let input = "";
+  process.stdin.on("data", chunk => {
+    input += chunk;
+    if (input.includes("\x1b[99;9u")) {
+      process.stdout.write("copy shortcut received\x1b[=2;2u");
+      input = "";
+    }
+  });
+  await new Promise(() => {});
+}
 console.log("codex args=" + args.join(" "));
 hook("SessionStart", { source: args[0] === "resume" ? "resume" : "startup" });
 let pending;
