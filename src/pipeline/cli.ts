@@ -81,6 +81,13 @@ function printTasks(all: boolean): void {
   console.log(r ? `\nrunner: on (pid ${r.pid}, ${r.parallel} parallel)` : "\nrunner: off (clamux pipeline start, or run to watch it)");
 }
 
+/** A path as people read it: relative inside the project, ~ under the home folder. */
+function shortPath(file: string, project: string): string {
+  if (file.startsWith(project + path.sep)) return path.relative(project, file);
+  const h = process.env.HOME;
+  return h && file.startsWith(h + path.sep) ? "~" + file.slice(h.length) : file;
+}
+
 /** A task's details, as lines of text (also used by the dashboard). */
 export function taskDetails(t: Task): string[] {
   const p = findPipeline(t.project, t.pipeline);
@@ -93,7 +100,7 @@ export function taskDetails(t: Task): string[] {
     else if (v) out.push(`${label}: ${v}`);
   }
   out.push("");
-  out.push(`pipeline  ${t.pipeline}${p ? ` · ${p.source}` : " (not found)"}`);
+  out.push(`pipeline  ${t.pipeline}${p ? ` · ${shortPath(p.source, t.project)}` : " (not found)"}`);
   if (p && !isBroken(p)) {
     out.push(`stages    ${p.stages.map((s, i) => {
       const r = t.results[s.id];
