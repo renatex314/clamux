@@ -158,6 +158,44 @@ describe("Clamux SDK", () => {
     assert.equal(cx.get("a").live, true);
   });
 
+  test("attach restores Codex keyboard flags for Cmd+C alongside mouse selection", { skip: process.platform === "win32" }, async () => {
+    process.env.FAKE_CODEX_KEYS = "1";
+    try {
+      await cx.create("copy", { dir: tmp, agent: "codex" });
+    } finally {
+      delete process.env.FAKE_CODEX_KEYS;
+    }
+    await cx.waitForIdle("copy", { timeoutMs: 8000 });
+    for (const flags of [5, 7]) {
+      const p = spawnPty(process.execPath, [process.env.CLAMUX_CLI, "attach", "copy"], {
+        name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: process.env,
+      });
+      let out = "", exitCode = null;
+      p.onData(d => { out += d; });
+      p.onExit(e => { exitCode = e.exitCode; });
+      const until = async text => {
+        for (let t = 0; t < 5000 && !out.includes(text); t += 50) await sleep(50);
+        assert.ok(out.includes(text), JSON.stringify(out));
+      };
+      try {
+        await until("select this text");
+        await until("\x1b[?1003h");
+        await until("\x1b[=" + flags + ";1u");
+        p.write("\x1b[99;9u"); // Command+C from a terminal with enhanced keyboard reporting
+        await until("\x1b[=2;2u");
+        assert.match(out, /copy shortcut received/);
+        p.write("\x02d");
+        for (let t = 0; t < 3000 && exitCode === null; t += 50) await sleep(50);
+        assert.equal(exitCode, 0);
+        assert.ok(out.includes("\x1b[=0;1u\x1b[?1049l"));
+      } finally {
+        if (exitCode === null) p.kill();
+      }
+    }
+    await cx.kill("copy");
+    cx.forget("copy");
+  });
+
   test("Ctrl-b d detaches whatever keyboard mode the app put the terminal in, and leaves the terminal clean", async () => {
     // What a terminal sends once Claude Code has turned on the kitty keyboard protocol, modifyOtherKeys and
     // mouse/focus reports. Each one detaches; they used to be ignored now and then.

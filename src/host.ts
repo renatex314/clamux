@@ -107,6 +107,39 @@ function modeSequences(m: { bracketedPasteMode: boolean; applicationCursorKeysMo
   return out;
 }
 
+/**
+ * xterm-headless doesn't serialize Kitty keyboard flags. Codex enables them before
+ * attach, so without replay Ghostty can lose the Command modifier on e.g. Cmd+C.
+ * Track parsed sequences (including split writes) separately for each screen.
+ */
+function trackKeyboard(term: import("@xterm/headless").Terminal): () => string {
+  const stacks = { normal: [0], alternate: [0] };
+  const active = () => stacks[term.buffer.active.type];
+  for (const prefix of [">", "<", "="]) {
+    term.parser.registerCsiHandler({ prefix, final: "u" }, ([value, mode]) => {
+      if (typeof value !== "number") return false;
+      const stack = active();
+      const flags = value & 31;
+      if (prefix === ">") {
+        if (stack.length === 32) stack.shift();
+        stack.push(flags);
+      } else if (prefix === "<") {
+        stack.length = Math.max(0, stack.length - (value || 1));
+        if (!stack.length) stack.push(0);
+      } else {
+        const current = stack.at(-1) ?? 0;
+        stack[stack.length - 1] = mode === 2 ? current | flags : mode === 3 ? current & ~flags : flags;
+      }
+      return true;
+    });
+  }
+  return () => {
+    const flags = active().at(-1);
+    // Set the current flags without growing the attaching terminal's stack.
+    return flags ? `\x1b[=${flags};1u` : "";
+  };
+}
+
 /** Runs one session: owns the agent pty and a virtual screen, and serves clients on a socket. */
 export async function runHost(name: string, cfg: HostConfig, settingsPath: string): Promise<void> {
   // Fixed for the life of the host; the session's current name is kept under it (see identity.ts), so the agent's
@@ -125,6 +158,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
   const term = new Terminal({ cols: cfg.cols, rows: cfg.rows, scrollback: 2000, allowProposedApi: true });
   const serializer = new SerializeAddon();
   term.loadAddon(serializer);
+  const keyboardMode = trackKeyboard(term);
 
   const isAgy = cfg.agent === "agy";
   const agentCmd = cfg.agent ?? "claude";
@@ -284,7 +318,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
         case "attach":
           resize(Number(m.cols) || cfg.cols, Number(m.rows) || cfg.rows);
           term.write("", () => {
-            send(sock, { t: "snapshot", d: "\x1b[2J\x1b[H" + serializer.serialize() + modeSequences(term.modes) });
+            send(sock, { t: "snapshot", d: "\x1b[2J\x1b[H" + serializer.serialize() + modeSequences(term.modes) + keyboardMode() });
             attached.add(sock);
           });
           break;
