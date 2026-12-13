@@ -15,6 +15,10 @@ export const SETTINGS = path.join(HOME_DIR, "settings.json");
 export const LINK_DIR = path.join(HOME_DIR, "link");
 /** Remote access settings (relay URL, OAuth client); environment variables override it. */
 export const REMOTE_CONFIG = path.join(HOME_DIR, "remote.json");
+/** Usage metrics: the transcript index, usage-limit snapshots, live context of each session. */
+export const USAGE_DIR = path.join(HOME_DIR, "usage");
+/** Handoff documents and their history, per session. */
+export const HANDOFF_DIR = path.join(HOME_DIR, "handoff");
 
 export const registryFile = (name: string) => path.join(RUN_DIR, `${name}.json`);
 export const configFile = (name: string) => path.join(RUN_DIR, `${name}.cfg`);

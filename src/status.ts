@@ -19,6 +19,60 @@ export interface Status {
   transcript_path?: string | null;
   /** The agent finished a turn that nobody has looked at yet (attach, dashboard preview, ask). */
   unread?: boolean;
+  /** The current turn edited files (for the automatic diagram at its end). */
+  edited?: boolean;
+  /** Background tasks (run_in_background shells and agents, monitors) that have not reported back yet. */
+  bg?: BackgroundTask[];
+  /** Jobs scheduled in the session (CronCreate, ScheduleWakeup). They live in the Claude Code process: a /clear
+   * (and so a handoff) keeps them firing, into a conversation that does not know them. */
+  jobs?: ScheduledJob[];
+}
+
+export interface ScheduledJob {
+  kind: "cron" | "wakeup";
+  /** The job id Claude Code gave it (CronCreate's 8 characters); null for a wakeup. */
+  id: string | null;
+  /** The cron expression, or "in <n>s" for a wakeup. */
+  schedule: string;
+  recurring: boolean;
+  /** The prompt it fires, cut to JOB_PROMPT_MAX characters. */
+  prompt: string;
+  /** When it was scheduled (seconds). */
+  at: number;
+  /** A wakeup's firing time (seconds). */
+  due?: number;
+}
+
+export const JOB_PROMPT_MAX = 200;
+/** Claude Code expires recurring jobs after 30 days. A one-shot cron is kept as long: we never see it fire. */
+const JOB_MAX_AGE_S = 30 * 24 * 3600;
+/** A wakeup past its time by this much has fired; a /loop that goes on schedules the next one. */
+const WAKEUP_GRACE_S = 10 * 60;
+
+/** The jobs that may still fire. */
+export function activeJobs(jobs: ScheduledJob[] | undefined, now = Date.now() / 1000): ScheduledJob[] {
+  return (jobs ?? []).filter((j) => (j.kind === "wakeup" ? (j.due ?? j.at) + WAKEUP_GRACE_S > now : now - j.at < JOB_MAX_AGE_S));
+}
+
+/** One line per job, for the handoff document's context. */
+export function describeJobs(jobs: ScheduledJob[]): string {
+  return jobs.map((j) => {
+    const when = j.kind === "wakeup"
+      ? `/loop wakeup at ${new Date((j.due ?? j.at) * 1000).toISOString()}`
+      : `cron ${j.id ?? "(id unknown)"} "${j.schedule}" ${j.recurring ? "recurring" : "one-shot, may have fired already"}`;
+    return `- ${when}: ${JSON.stringify(j.prompt)}`;
+  }).join("\n");
+}
+
+export interface BackgroundTask {
+  /** The tool_use id that started it; Claude Code repeats it in the task's completion notification. */
+  id: string | null;
+  /** The task id Claude Code gave it (backgroundTaskId, agentId...). */
+  task: string | null;
+  /** When it started (seconds). */
+  at: number;
+  /** Size of the transcript then: its completion notification can only come after this point. */
+  off: number;
 }
 
 export interface Row {
@@ -114,7 +168,8 @@ export function describe(name: string, live: Set<string>, delegations = readDele
   let detail = st.tool ?? "";
   let ageS = now - (st.since ?? now);
   if (state === "waiting") detail = (st.message ?? "").slice(0, 50);
-  if (state === "working" && st.updated && now - st.updated > STALE_AFTER_S) {
+  // Waiting on a background task sends no events for as long as the task runs: that is not a stale status.
+  if (state === "working" && st.updated && now - st.updated > STALE_AFTER_S && !st.bg?.length) {
     state = "stale?";
     detail = `no event for ${fmtAge(now - st.updated)}`;
   }

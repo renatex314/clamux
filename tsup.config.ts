@@ -7,6 +7,8 @@ export default defineConfig({
     // Loaded only by `clamux remote ...` (dynamic import); a separate entry so tests can import it from dist/.
     // The test-only module (fixed ephemerals) is never built here: see tsup.test.config.ts.
     "remote/noise": "src/remote/noise/index.ts",
+    // Usage metrics internals, for the tests (the CLI loads them lazily).
+    usage: "src/usage/index.ts",
   },
   format: ["esm"],
   target: "node20",

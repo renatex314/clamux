@@ -16,12 +16,13 @@ const cli = process.env.CLAMUX_CLI ?? path.join(path.dirname(fileURLToPath(impor
 if (process.env.FAKE_ENV_DIR) {
   fs.writeFileSync(path.join(process.env.FAKE_ENV_DIR, `${process.env.CLAMUX_NAME ?? process.pid}.json`), JSON.stringify(process.env));
 }
-const hook = (event) =>
+// --fork-session: like Claude, the forked conversation gets an id of its own; /clear starts another one.
+let sessionId = process.argv.includes("--fork-session") ? `fake-fork-${process.pid}` : "fake-1";
+const hook = (event, extra = {}) =>
   spawnSync(process.execPath, [cli, "hook"], {
     input: JSON.stringify({
-      // --fork-session: like Claude, the forked conversation gets an id of its own.
-      hook_event_name: event, session_id: process.argv.includes("--fork-session") ? `fake-fork-${process.pid}` : "fake-1", cwd: process.cwd(),
-      tool_name: "Bash", transcript_path: transcript,
+      hook_event_name: event, session_id: sessionId, cwd: process.cwd(),
+      tool_name: "Bash", transcript_path: transcript, ...extra,
     }),
     env: process.env,
   });
@@ -67,7 +68,22 @@ async function* bracketedPrompts() {
 
 const prompts = process.env.FAKE_BRACKETED === "1" ? bracketedPrompts() : readline.createInterface({ input: process.stdin });
 for await (const line of prompts) {
+  // Slash commands clamux types during a handoff: /clear starts a new conversation (SessionStart, source "clear"),
+  // whose hook output is saved next to the transcript for the test to read; /model only answers.
+  if (line.trim() === "/clear") {
+    sessionId = `fake-clear-${Date.now()}`;
+    const r = hook("SessionStart", { source: "clear" });
+    fs.writeFileSync(path.join(process.env.HOME ?? ".", `clear-${process.env.CLAMUX_NAME ?? "x"}.json`), r.stdout ?? "");
+    console.log("conversation cleared");
+    continue;
+  }
+  if (line.startsWith("/model ")) { console.log(`model set to ${line.slice(7).trim()}`); continue; }
   hook("UserPromptSubmit");
+  // The handoff prompt: write the document where it asks, like a real session would.
+  const to = /Write it to (.+?) \(create the file/.exec(line);
+  if (line.includes("[clamux handoff]") && to) {
+    fs.writeFileSync(to[1], "# Handoff\n\n## Goal\nfinish the fake task\n\n## Next\n- write the tests\n");
+  }
   log("user", line);
   hook("PreToolUse");
   log("assistant", [{ type: "text", text: "thinking out loud" }, { type: "tool_use", name: "Bash" }]);
