@@ -15,6 +15,7 @@ import { fmtLeft, fmtPct, fmtTok, fmtUsd } from "./usage/format.js";
 import { limitAccounts, limitStatus, type Live } from "./usage/limits.js";
 import { Lines, type Line } from "./usage/lines.js";
 import { LOGO, LOGO_HEIGHT, LOGO_WIDTH, WORDMARK } from "./logo.js";
+import { PipelineTab } from "./pipeline/tab.js";
 import { buildReport, type Report } from "./usage/report.js";
 import { dayKey } from "./usage/scan.js";
 import { saveSummary } from "./usage/commands.js";
@@ -198,13 +199,15 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const [reportTick, setReportTick] = useState(0);
   const [mSel, setMSel] = useState(0);
   const [eSel, setESel] = useState(0);
+  // The pipeline tab has a field or prompt open: Tab and q are its keys then.
+  const pipeBusy = useRef(false);
   const [lives] = useTick(readLives, 2000);
   const [cfg, refreshCfg] = useTick(readConfig, 3000);
   const [summary] = useTick(readSummary, 5000);
   const [limits] = useTick(() => limitAccounts().map((a) => limitStatus(a)).filter((l) => l !== null), 5000);
   const [measured, setMeasured] = useState<Measured[] | null>(() => readMeasure(defaultClaudeDir())?.items ?? null);
   useEffect(() => {
-    if (tab === "sessions") return;
+    if (tab === "sessions" || tab === "pipeline") return;
     let cancelled = false;
     setLoading(true);
     // Deferred so the tab is drawn first: the first scan of a large history takes a moment.
@@ -337,7 +340,9 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     if (mode.kind === "diagram") return diagramKeys(ch, key);
     if (mode.kind === "handoff") return handoffKeys(ch, key);
     if (mode.kind === "profile") return profileKeys(ch, key);
+    if (mode.kind === "list" && tab === "pipeline" && pipeBusy.current) return;
     if (mode.kind === "list" && key.tab) return setTab(TABS[(TABS.indexOf(tab) + (key.shift ? TABS.length - 1 : 1)) % TABS.length]!);
+    if (mode.kind === "list" && tab === "pipeline") return void (ch === "q" && exit());
     if (mode.kind === "list" && tab !== "sessions") return usageKeys(ch, key);
     if (mode.kind === "list") {
       if (ch === "h" && sel) return openHandoff(sel.name);
@@ -782,6 +787,15 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
         <Box height={bodyH} flexShrink={0} overflow="hidden" paddingX={1}>
           <Lines lines={overlay.slice(0, bodyH)} />
         </Box>
+      ) : tab === "pipeline" ? (
+        <Box height={bodyH + 1} flexShrink={0} overflow="hidden">
+          <PipelineTab
+            width={W} height={bodyH + 1} active={mode.kind === "list"}
+            onAttach={(name) => { onAction({ attach: name }); exit(); }}
+            onBusy={(b) => { pipeBusy.current = b; }}
+            onMsg={setMsg}
+          />
+        </Box>
       ) : tab !== "sessions" ? (
         <Box height={bodyH} flexShrink={0} overflow="hidden" flexDirection="column">
           <Lines lines={view.slice(top2, top2 + bodyH)} />
@@ -910,7 +924,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
       )}
 
       <Box flexDirection="column">
-        {mode.kind === "list" && tab !== "sessions" && (
+        {mode.kind === "list" && tab !== "sessions" && tab !== "pipeline" && (
           <Text dimColor wrap="truncate-end">
             {tab === "metrics"
               ? "⇥ tabs  ←→ period  a account  g group  ↑↓ session  ⏎ attach  h handoff  v diagram  j/k PgUp/PgDn scroll  e export CSV  r refresh  q quit"

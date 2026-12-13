@@ -1,0 +1,347 @@
+import fs from "node:fs";
+import path from "node:path";
+import { parse as parseYaml, YAMLParseError } from "yaml";
+import { HOME_DIR } from "../paths.js";
+import { TEMPLATES } from "./templates.js";
+
+/** One input a task of this pipeline asks for: a line of text, or a list. */
+export interface InputDef {
+  type: "text" | "list";
+  label: string;
+  required: boolean;
+  hint?: string;
+}
+
+/** Where a stage's outcome sends the task instead of the next stage, and how many times it may. */
+export interface Goto {
+  on: string;
+  to: string;
+  max: number;
+}
+
+export interface Permissions {
+  /** Claude Code permission mode for the session: acceptEdits, default, plan, auto or bypassPermissions. */
+  mode?: string;
+  /** Tools allowed without asking (Claude Code rules, e.g. "Bash(npm test *)"). */
+  allow?: string[];
+  /** Tools never allowed. */
+  deny?: string[];
+}
+
+interface StageBase {
+  id: string;
+  /** What the stage shows as while the task is in it (default: the id). */
+  label: string;
+  goto: Goto[];
+}
+
+export interface AgentStage extends StageBase {
+  type: "agent";
+  prompt: string;
+  model?: string;
+  /** No edits: Edit, Write and NotebookEdit are denied. */
+  readOnly: boolean;
+  /** The key of the reply's JSON that holds the outcome (default "status"). */
+  outcome: string;
+  /** Minutes the stage may run (default 60). */
+  timeout: number;
+  permissions: Permissions;
+  /** Reuse the stage's session when the task comes back to it (default true): it keeps what it learned. */
+  keepSession: boolean;
+}
+
+export interface RunStage extends StageBase {
+  type: "run";
+  run: string[];
+  /** Minutes each command may run (default 20). */
+  timeout: number;
+}
+
+export interface HumanStage extends StageBase {
+  type: "human";
+  /** Shown to you while the task waits here. */
+  ask?: string;
+}
+
+export interface ParallelStage extends StageBase {
+  type: "parallel";
+  stages: AgentStage[];
+}
+
+export type Stage = AgentStage | RunStage | HumanStage | ParallelStage;
+
+export interface Pipeline {
+  name: string;
+  description: string;
+  /** Where it was read from: a file, or "template:<name>" for a built-in one. */
+  source: string;
+  /** "project", "user" or "template". */
+  scope: "project" | "user" | "template";
+  inputs: Record<string, InputDef>;
+  /** worktree: each task gets its own branch and worktree, merged when you approve. dir: work in the project folder. */
+  workspace: "worktree" | "dir";
+  /** Branch tasks start from and merge into (default: the project's current branch). */
+  base?: string;
+  account?: string;
+  model?: string;
+  permissions: Permissions;
+  /** Permission prompts denied before the task stops and waits for you (default 3). */
+  maxDenials: number;
+  /** Pause new agent stages while the 5-hour limit is projected over this percent (default 90; 0 turns it off). */
+  pauseAt: number;
+  stages: Stage[];
+}
+
+/** A pipeline that failed to load, with every problem found. */
+export interface Broken {
+  name: string;
+  source: string;
+  scope: Pipeline["scope"];
+  errors: string[];
+}
+
+/** Outcomes that move a task on to the next stage. */
+export const SUCCESS = new Set(["done", "pass", "ok", "approve", "approved", "success"]);
+export const isSuccess = (outcome: string) => SUCCESS.has(outcome.toLowerCase());
+
+export const userPipelineDir = () => path.join(HOME_DIR, "pipelines");
+export const projectPipelineDir = (project: string) => path.join(project, ".clamux", "pipelines");
+
+const ID = /^[A-Za-z0-9_-]+$/;
+const STAGE_TYPES = ["agent", "run", "human", "parallel"];
+
+type Raw = Record<string, unknown>;
+const isObj = (v: unknown): v is Raw => !!v && typeof v === "object" && !Array.isArray(v);
+const strList = (v: unknown): string[] | null =>
+  v === undefined || v === null ? [] : typeof v === "string" ? [v] : Array.isArray(v) && v.every((x) => typeof x === "string") ? (v as string[]) : null;
+
+/** Reads "45", "45m", "2h" or "90s" as minutes. */
+function minutes(v: unknown, dflt: number): number | null {
+  if (v === undefined) return dflt;
+  if (typeof v === "number" && v > 0) return v;
+  const m = typeof v === "string" ? /^(\d+(?:\.\d+)?)\s*(s|m|h)?$/.exec(v.trim()) : null;
+  if (!m) return null;
+  const n = Number(m[1]);
+  return m[2] === "h" ? n * 60 : m[2] === "s" ? n / 60 : n;
+}
+
+function parseGoto(v: unknown, where: string, errors: string[]): Goto[] {
+  if (v === undefined || v === null) return [];
+  const items = Array.isArray(v) ? v : [v];
+  const out: Goto[] = [];
+  for (const g of items) {
+    if (!isObj(g)) { errors.push(`${where}: each goto is { on, to, max }`); continue; }
+    const on = typeof g.on === "string" || typeof g.on === "number" ? String(g.on) : null;
+    const to = typeof g.to === "string" ? g.to : null;
+    if (!on) errors.push(`${where}: goto needs "on" (the outcome that triggers it)`);
+    if (!to) errors.push(`${where}: goto needs "to" (a stage id)`);
+    if (g.max === undefined) errors.push(`${where}: goto "${to ?? "?"}" has no limit (add max)`);
+    else if (typeof g.max !== "number" || g.max < 1 || !Number.isInteger(g.max)) errors.push(`${where}: goto max must be a whole number of at least 1`);
+    if (on && to && typeof g.max === "number") out.push({ on, to, max: g.max });
+  }
+  return out;
+}
+
+function parsePermissions(v: unknown, where: string, errors: string[]): Permissions {
+  if (v === undefined || v === null) return {};
+  if (!isObj(v)) { errors.push(`${where}: permissions is { mode, allow, deny }`); return {}; }
+  const allow = strList(v.allow), deny = strList(v.deny);
+  if (!allow) errors.push(`${where}: permissions.allow must be a list of tool rules`);
+  if (!deny) errors.push(`${where}: permissions.deny must be a list of tool rules`);
+  if (v.mode !== undefined && typeof v.mode !== "string") errors.push(`${where}: permissions.mode must be a string`);
+  return { mode: typeof v.mode === "string" ? v.mode : undefined, allow: allow ?? [], deny: deny ?? [] };
+}
+
+function parseStage(s: unknown, i: number, errors: string[], nested = false): Stage | null {
+  if (!isObj(s)) { errors.push(`stage ${i + 1}: must be a mapping`); return null; }
+  const id = typeof s.id === "string" ? s.id : "";
+  const where = `stage "${id || i + 1}"`;
+  if (!id) errors.push(`stage ${i + 1}: needs an id`);
+  else if (!ID.test(id)) errors.push(`${where}: id may only contain letters, digits, - and _`);
+  const type = typeof s.type === "string" ? s.type : "";
+  if (!STAGE_TYPES.includes(type)) { errors.push(`${where}: type must be one of ${STAGE_TYPES.join(", ")}`); return null; }
+  if (nested && type !== "agent") { errors.push(`${where}: a parallel stage can only hold agent stages`); return null; }
+  const label = typeof s.label === "string" ? s.label : id;
+  const goto = parseGoto(s.goto, where, errors);
+  if (type === "agent") {
+    if (typeof s.prompt !== "string" || !s.prompt.trim()) errors.push(`${where}: an agent stage needs a prompt`);
+    const timeout = minutes(s.timeout, 60);
+    if (timeout === null) errors.push(`${where}: timeout is minutes, or e.g. "45m" / "2h"`);
+    return {
+      id, label, goto, type, prompt: typeof s.prompt === "string" ? s.prompt : "",
+      model: typeof s.model === "string" ? s.model : undefined,
+      readOnly: s.readOnly === true || s["read-only"] === true,
+      outcome: typeof s.outcome === "string" ? s.outcome : "status",
+      timeout: timeout ?? 60,
+      permissions: parsePermissions(s.permissions, where, errors),
+      keepSession: s.keepSession !== false,
+    };
+  }
+  if (type === "run") {
+    const run = strList(s.run);
+    if (!run || !run.length) errors.push(`${where}: a run stage needs "run": a command or a list of commands`);
+    const timeout = minutes(s.timeout, 20);
+    if (timeout === null) errors.push(`${where}: timeout is minutes, or e.g. "45m" / "2h"`);
+    return { id, label, goto, type, run: run ?? [], timeout: timeout ?? 20 };
+  }
+  if (type === "human") return { id, label, goto, type, ask: typeof s.ask === "string" ? s.ask : undefined };
+  if (!Array.isArray(s.stages) || s.stages.length < 2) { errors.push(`${where}: a parallel stage needs "stages" with at least two agent stages`); return null; }
+  const inner = s.stages.map((x, j) => parseStage(x, j, errors, true)).filter((x): x is AgentStage => !!x);
+  for (const x of inner) if (x.goto.length) errors.push(`stage "${x.id}": goto belongs on the parallel stage "${id}", not inside it`);
+  return { id, label, goto, type: "parallel", stages: inner };
+}
+
+/** Parses and checks a pipeline. Returns every problem, not just the first. */
+export function parsePipeline(text: string, source: string, scope: Pipeline["scope"], fallbackName: string): Pipeline | Broken {
+  const errors: string[] = [];
+  let raw: unknown;
+  try {
+    raw = parseYaml(text);
+  } catch (e) {
+    const msg = e instanceof YAMLParseError ? e.message.split("\n")[0] : String(e);
+    return { name: fallbackName, source, scope, errors: [`not valid YAML: ${msg}`] };
+  }
+  if (!isObj(raw)) return { name: fallbackName, source, scope, errors: ["the file must be a mapping (name, inputs, stages, ...)"] };
+  const name = typeof raw.name === "string" ? raw.name : fallbackName;
+  if (!ID.test(name)) errors.push(`name "${name}" may only contain letters, digits, - and _`);
+
+  const inputs: Record<string, InputDef> = {};
+  if (raw.inputs !== undefined) {
+    if (!isObj(raw.inputs)) errors.push("inputs is a mapping: name -> { type: text|list, label, required }");
+    else {
+      for (const [k, v] of Object.entries(raw.inputs)) {
+        if (!ID.test(k)) { errors.push(`input "${k}": names may only contain letters, digits, - and _`); continue; }
+        const d = typeof v === "string" ? { type: v } : isObj(v) ? v : null;
+        if (!d) { errors.push(`input "${k}": must be text, list, or { type, label, required }`); continue; }
+        const type = d.type ?? "text";
+        if (type !== "text" && type !== "list") { errors.push(`input "${k}": type must be text or list`); continue; }
+        inputs[k] = {
+          type, label: typeof d.label === "string" ? d.label : k, required: d.required === true,
+          hint: typeof d.hint === "string" ? d.hint : undefined,
+        };
+      }
+    }
+  }
+
+  const workspace = raw.workspace ?? "worktree";
+  if (workspace !== "worktree" && workspace !== "dir") errors.push('workspace must be "worktree" or "dir"');
+  const maxDenials = raw.maxDenials ?? 3;
+  if (typeof maxDenials !== "number" || maxDenials < 0) errors.push("maxDenials must be a number");
+  const pauseAt = raw.pauseAt ?? 90;
+  if (typeof pauseAt !== "number" || pauseAt < 0 || pauseAt > 100) errors.push("pauseAt is a percent (0 turns the pause off)");
+
+  if (!Array.isArray(raw.stages) || !raw.stages.length) errors.push("stages: a pipeline needs at least one stage");
+  const stages = (Array.isArray(raw.stages) ? raw.stages : []).map((s, i) => parseStage(s, i, errors)).filter((s): s is Stage => !!s);
+  const ids = new Set<string>();
+  for (const s of [...stages, ...stages.flatMap((s) => (s.type === "parallel" ? s.stages : []))]) {
+    if (ids.has(s.id)) errors.push(`stage id "${s.id}" is used twice`);
+    ids.add(s.id);
+  }
+  const top = new Set(stages.map((s) => s.id));
+  for (const s of stages) {
+    for (const g of s.goto) if (!top.has(g.to)) errors.push(`stage "${s.id}": goto "${g.to}" is not a stage of this pipeline`);
+  }
+  // A prompt may only use inputs and the variables the runner fills in.
+  const known = new Set([...Object.keys(inputs), ...PROMPT_VARS]);
+  for (const s of [...stages, ...stages.flatMap((s) => (s.type === "parallel" ? s.stages : []))]) {
+    if (s.type !== "agent") continue;
+    for (const v of templateVars(s.prompt)) {
+      if (!known.has(v.split(".")[0]!)) errors.push(`stage "${s.id}": the prompt uses {{${v}}}, which is not an input or a pipeline variable`);
+    }
+  }
+
+  if (errors.length) return { name, source, scope, errors };
+  return {
+    name, source, scope, inputs, workspace: workspace as Pipeline["workspace"],
+    description: typeof raw.description === "string" ? raw.description.trim() : "",
+    base: typeof raw.base === "string" ? raw.base : undefined,
+    account: typeof raw.account === "string" ? raw.account : undefined,
+    model: typeof raw.model === "string" ? raw.model : undefined,
+    permissions: parsePermissions(raw.permissions, "pipeline", errors),
+    maxDenials: maxDenials as number, pauseAt: pauseAt as number, stages,
+  };
+}
+
+export const isBroken = (p: Pipeline | Broken): p is Broken => "errors" in p;
+
+function readDir(dir: string, scope: Pipeline["scope"]): Array<Pipeline | Broken> {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort();
+  } catch {
+    return [];
+  }
+  return names.map((f) => {
+    const file = path.join(dir, f);
+    return parsePipeline(fs.readFileSync(file, "utf8"), file, scope, f.replace(/\.ya?ml$/, ""));
+  });
+}
+
+/** Built-in pipelines: usable by name, and the starting point for `clamux pipeline init`. */
+export function templates(): Pipeline[] {
+  return Object.entries(TEMPLATES).map(([name, text]) => parsePipeline(text, `template:${name}`, "template", name) as Pipeline);
+}
+
+/**
+ * Every pipeline a project can use: its own (.clamux/pipelines), yours (~/.clamux/pipelines), then the built-in
+ * templates. A name defined in more than one place resolves to the first; the others are listed as shadowed.
+ */
+export function listPipelines(project: string | null): Array<Pipeline | Broken> {
+  return [
+    ...(project ? readDir(projectPipelineDir(project), "project") : []),
+    ...readDir(userPipelineDir(), "user"),
+    ...templates(),
+  ];
+}
+
+/** The pipeline a name resolves to for a project, or why it can't be used. */
+export function findPipeline(project: string | null, name: string): Pipeline | Broken | null {
+  return listPipelines(project).find((p) => p.name === name) ?? null;
+}
+
+/** Reads a pipeline from a file path (for `clamux pipeline check <file>`). */
+export function loadPipelineFile(file: string): Pipeline | Broken {
+  const name = path.basename(file).replace(/\.ya?ml$/, "");
+  return parsePipeline(fs.readFileSync(file, "utf8"), path.resolve(file), "project", name);
+}
+
+/** Variables the runner fills in, besides the pipeline's inputs. */
+export const PROMPT_VARS = ["task", "project", "branch", "base", "round", "feedback", "changes", "stages", "previous"];
+
+function templateVars(t: string): string[] {
+  return [...t.matchAll(/\{\{\s*[#^/]?\s*([\w.-]+)\s*\}\}/g)].map((m) => m[1]!);
+}
+
+export type Vars = Record<string, string | string[] | Record<string, string> | undefined>;
+
+function lookup(vars: Vars, key: string): string | string[] | undefined {
+  const [head, ...rest] = key.split(".");
+  const v = vars[head!];
+  if (!rest.length) return typeof v === "object" && !Array.isArray(v) ? undefined : v;
+  return v && typeof v === "object" && !Array.isArray(v) ? v[rest.join(".")] : undefined;
+}
+
+const filled = (v: string | string[] | undefined) => (Array.isArray(v) ? v.length > 0 : !!v && v.trim() !== "");
+
+/**
+ * Fills a prompt: {{name}} is the value (a list becomes numbered lines), {{#name}}...{{/name}} is kept only when
+ * the value is set, {{^name}}...{{/name}} only when it is not. {{previous.<stage>}} is that stage's summary.
+ */
+export function render(template: string, vars: Vars): string {
+  const sections = /\{\{\s*([#^])\s*([\w.-]+)\s*\}\}([\s\S]*?)\{\{\s*\/\s*\2\s*\}\}/g;
+  let out = template;
+  for (let i = 0; i < 5 && sections.test(out); i++) {
+    sections.lastIndex = 0;
+    out = out.replace(sections, (_m, kind: string, key: string, body: string) => (filled(lookup(vars, key)) === (kind === "#") ? body : ""));
+  }
+  out = out.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (_m, key: string) => {
+    const v = lookup(vars, key);
+    return Array.isArray(v) ? v.map((x, i) => `${i + 1}. ${x}`).join("\n") : (v ?? "");
+  });
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** Stage ids in order, with the stages of a parallel stage inside it. */
+export function stageNames(p: Pipeline): string {
+  return p.stages.map((s) => (s.type === "parallel" ? `${s.id} (${s.stages.map((x) => x.id).join(" ∥ ")})` : s.id)).join(" → ");
+}
