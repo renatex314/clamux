@@ -57,6 +57,8 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
                                   what each MCP server and plugin adds to every request
   clamux diagram auto on|off [<name>]
                                   draw a diagram of what changed at the end of every turn (default off)
+  clamux pipeline ...             run tasks through pipelines of agents, checks and your approval
+                                  (clamux pipeline help; also the pipeline tab of the dashboard)
   clamux setup [--remove]         register the MCP server, the usage skill and the Claude Code plugin
 
 Status comes from lifecycle hooks (loaded per session via \`claude --settings\` for Claude Code,
@@ -456,6 +458,10 @@ async function main(): Promise<void> {
     case "diagram": {
       const { runDiagram } = await import("./usage/commands.js");
       return runDiagram(rest);
+    }
+    case "pipeline": {
+      const { runPipeline } = await import("./pipeline/cli.js");
+      return runPipeline(rest);
     }
     case "clean": {
       const stale = cleanStale();

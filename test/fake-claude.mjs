@@ -6,7 +6,8 @@ import path from "node:path";
 import readline from "node:readline";
 
 // Like Claude, the transcript exists once a conversation does (FAKE_NO_TRANSCRIPT=1 simulates one that never started).
-const transcript = path.join(process.env.HOME ?? ".", "fake.jsonl");
+// FAKE_OWN_TRANSCRIPT=1: one transcript per session, as Claude Code has (sessions running side by side don't share one).
+const transcript = path.join(process.env.HOME ?? ".", process.env.FAKE_OWN_TRANSCRIPT === "1" ? `fake-${process.env.CLAMUX_NAME ?? process.pid}.jsonl` : "fake.jsonl");
 if (process.env.FAKE_NO_TRANSCRIPT !== "1") fs.writeFileSync(transcript, "");
 
 // --fork-session: like Claude, the forked conversation gets an id of its own; /clear starts another one.
@@ -59,6 +60,31 @@ async function* bracketedPrompts() {
   }
 }
 
+// A clamux pipeline stage: reply with the JSON block the runner asks for. $HOME/fake-pipeline/<stage>.jsonl holds
+// the replies in order (the last one repeats); <stage>.write, if there, is written to fake-<stage>.txt in the folder.
+function pipelineReply(prompt) {
+  const m = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(prompt);
+  const retry = prompt.startsWith("[clamux pipeline] Your reply did not end");
+  if (!m && !retry) return null;
+  const stage = m ? m[1] : lastStage;
+  lastStage = stage;
+  const dir = path.join(process.env.HOME ?? ".", "fake-pipeline");
+  const n = (counts[stage] = (counts[stage] ?? 0) + 1);
+  let json = { status: "done", verdict: "APPROVE", summary: `fake ${stage} round ${n}` };
+  try {
+    const lines = fs.readFileSync(path.join(dir, `${stage}.jsonl`), "utf8").split("\n").filter(Boolean);
+    json = JSON.parse(lines[Math.min(n, lines.length) - 1]);
+  } catch { /* the default */ }
+  try {
+    fs.writeFileSync(path.join(process.cwd(), `fake-${stage}.txt`), `${fs.readFileSync(path.join(dir, `${stage}.write`), "utf8")} round ${n}\n`);
+  } catch { /* nothing to write */ }
+  fs.appendFileSync(path.join(process.env.HOME ?? ".", "fake-pipeline-prompts.txt"), `--- ${stage} ${n}\n${prompt}\n`);
+  if (json === "none") return "I forgot the block";
+  return "Here is my result.\n```json\n" + JSON.stringify(json) + "\n```";
+}
+let lastStage = "";
+const counts = {};
+
 const prompts = process.env.FAKE_BRACKETED === "1" ? bracketedPrompts() : readline.createInterface({ input: process.stdin });
 for await (const line of prompts) {
   // Slash commands clamux types during a handoff: /clear starts a new conversation (SessionStart, source "clear"),
@@ -92,9 +118,10 @@ for await (const line of prompts) {
     process.stdout.write("   ABC\n\x1b[3DXYZ\r\n");
     spawnSync("stty", ["opost"], { stdio: ["inherit", "ignore", "ignore"] });
   }
-  console.log("answer: " + line);
+  const reply = pipelineReply(line) ?? "answer: " + line;
+  console.log(reply);
   log("assistant", [{ type: "thinking", thinking: "" }]);
-  log("assistant", [{ type: "text", text: "answer: " + line }]);
+  log("assistant", [{ type: "text", text: reply }]);
   hook("PostToolUse");
   hook("Stop");
 }

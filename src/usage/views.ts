@@ -9,8 +9,8 @@ import { B, D, S, box, hbar, meter, side, skip, split, vchart, width, type Line,
 import type { Measured } from "./profile.js";
 import type { Report } from "./report.js";
 
-export type Tab = "sessions" | "metrics" | "economy";
-export const TABS: Tab[] = ["sessions", "metrics", "economy"];
+export type Tab = "sessions" | "metrics" | "economy" | "pipeline";
+export const TABS: Tab[] = ["sessions", "metrics", "economy", "pipeline"];
 export const PERIODS = [1, 7, 14, 30];
 
 /** The tab bar: "clamux  sessions  metrics  economy". */

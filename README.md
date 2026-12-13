@@ -13,7 +13,7 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 ![platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-555)
 [![license](https://img.shields.io/npm/l/@renatex314/clamux?color=blue)](LICENSE)
 
-[Quick start](#quick-start) · [Dashboard](#dashboard) · [Groups](#groups) · [Accounts](#accounts) · [CLI](#cli) · [SDK](#sdk) · [MCP server](#mcp-server)
+[Quick start](#quick-start) · [Dashboard](#dashboard) · [Groups](#groups) · [Accounts](#accounts) · [Pipelines](#pipelines) · [CLI](#cli) · [SDK](#sdk) · [MCP server](#mcp-server)
 
 <img src="docs/images/dashboard.png" alt="The clamux dashboard: sessions grouped into backend and frontend, one working, one waiting for input, with a live preview of the selected session" width="900">
 
@@ -30,6 +30,7 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 - **Usage limits and cost, in the terminal**: how much of the 5-hour and weekly limits each account has used and when it runs out at the current pace, cost per day, project, model and tool, and where the limit goes. In the dashboard, in a status line inside every clamux session, and as `/clamux:status`.
 - **Ways to spend less of the limit**: a handoff that moves a long conversation into a fresh one, context profiles that load fewer MCP servers and plugins per group, warnings for files read twice, and long command output cut down.
 - **Diagrams of what was built**: `/clamux:diagram` draws the flow and architecture of what a session changed, in the terminal, and saves it with a Mermaid version.
+- **Pipelines**: queue a task and agents implement it, your checks run, a second agent reviews it, and it waits for your approval before merging. You define the pipelines in YAML.
 - **A typed SDK**: `ask()` a session something and get Claude's reply as plain text, or `watch()` every state change.
 - **An MCP server**, so Claude Code itself can start sessions and delegate work to them.
 - **Claude Code and Antigravity CLI** (`agy`), natively on macOS, Linux and Windows. No tmux needed.
@@ -168,6 +169,81 @@ Set in the economy tab (or `economy` in `~/.clamux/config.json`), for clamux ses
 - **Cut long Bash output** (off by default): output over 20k characters keeps its first and last 60 lines; the whole of it goes to a file under `~/.clamux/usage/full/` that Claude can grep.
 - **Automatic diagrams**: `clamux diagram auto on <session>` makes a turn that edited files end with a diagram of what it changed.
 
+## Pipelines
+
+A pipeline takes a task through a series of stages: agents that do the work, commands that check it, agents that review it, and you. Each task gets its own git worktree and branch (`pipeline/<task>`), so several run at once without touching your working copy. When you approve, the branch is merged into its base branch with a fast-forward. Nothing is pushed.
+
+```bash
+clamux pipeline new trust-preaccept --goal "Pre-accept the folder-trust prompt for allowlisted dirs" \
+  --set acceptance="Allowlisted dir: the session starts without the prompt" \
+  --set acceptance="Other dirs still show it" --set allowedPaths="src/**"
+clamux pipeline run          # or: clamux pipeline start (in the background)
+clamux pipeline ls
+clamux pipeline show trust-preaccept
+clamux pipeline diff trust-preaccept
+clamux pipeline approve trust-preaccept                      # merge into the base branch
+clamux pipeline reject trust-preaccept -m "keep host.ts as it was"   # back to the implementer with your note
+```
+
+The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it): tasks by project, the selected task's stages, checks, scope flags, review and history, and a live view of the stage at work. Keys: `a` approve, `r` reject with a note, `R` retry, `d` diff, `t` attach to the stage's session, `n` new task, `P` pipelines, `p` runner on/off, `x` delete.
+
+**Built-in pipelines**: `code-change` (implement → checks → review → approve, the default), `single-agent`, `research` and `parallel` (two agents at once, then a review). `clamux pipeline pipelines` lists what a project can use and whether each one is valid.
+
+**Your own pipelines** are YAML files in `.clamux/pipelines/` (the project's, versioned with it) or `~/.clamux/pipelines/` (yours, for every project). Start from a built-in one with `clamux pipeline init code-change --as my-flow`, then check it with `clamux pipeline check`.
+
+```yaml
+name: my-flow
+description: implement, test, review, approve
+inputs:                      # what a task of this pipeline asks for (the new-task form follows them)
+  goal: { type: text, required: true }
+  acceptance: { type: list }
+  allowedPaths: { type: list, label: may change }   # files outside these get a ⚑ flag, not a failure
+workspace: worktree          # or dir: work in the project folder, no branch, no merge
+permissions:                 # for every agent stage (Claude Code rules)
+  mode: acceptEdits
+  allow: ["Bash(npm test *)"]
+  deny: ["Bash(git push *)", "Bash(npm publish *)"]
+stages:
+  - id: implement
+    type: agent              # a Claude Code session
+    model: sonnet
+    prompt: |
+      Implement: {{goal}}
+      {{#acceptance}}Criteria:
+      {{acceptance}}{{/acceptance}}
+      {{#feedback}}Fix what this points out: {{feedback}}{{/feedback}}
+      Reply JSON: {"status": "done" | "blocked", "summary": "..."}
+  - id: checks
+    type: run                # shell commands in the worktree; any failure is "fail"
+    run: [npm run typecheck, npm test]
+    goto: [{ on: fail, to: implement, max: 2 }]
+  - id: review
+    type: agent
+    model: opus
+    readOnly: true           # Edit, Write and NotebookEdit are denied
+    outcome: verdict         # the key of the reply's JSON that decides where the task goes
+    prompt: |
+      Review the changes (git diff {{base}}...HEAD) against: {{goal}}
+      Files: {{changes}}
+      Reply JSON: {"verdict": "APPROVE" | "CHANGES", "summary": "..."}
+    goto: [{ on: CHANGES, to: implement, max: 2 }]
+  - id: approve
+    type: human              # waits for you: approve, or reject with a note
+    goto: [{ on: reject, to: implement, max: 2 }]
+```
+
+How a task moves:
+
+- Every agent stage ends its reply with a JSON block; the runner asks again once if it is missing. An outcome of `done`, `pass`, `ok` or `approve` goes on to the next stage. Anything else follows the stage's `goto` with that outcome, and the reason (failed check output, the reviewer's summary, your note) reaches the next agent as `{{feedback}}`.
+- Every `goto` needs a `max`. When it is used up, or an outcome has no `goto`, the task stops as `needs-you`: `retry` runs the stage again, `reject` sends it back or ends it.
+- A `parallel` stage runs its agent stages at the same time, in the same worktree.
+- Prompts can use the task's inputs and `{{task}}`, `{{branch}}`, `{{base}}`, `{{round}}`, `{{feedback}}`, `{{changes}}` (files changed so far) and `{{previous.<stage>}}` (that stage's summary). `{{#x}}...{{/x}}` is kept only when `x` is set.
+- Permission prompts are denied and the agent is told why, up to `maxDenials` (default 3) per stage; then the task stops for you. Folders the pipeline works in are marked as trusted in Claude Code's config, so sessions don't stop on the trust prompt.
+- The runner runs two tasks at a time (`--parallel N`), and holds new agent stages while the 5-hour limit is projected over `pauseAt` (default 90%). Stopping it leaves running tasks as they are; the next runner picks them up.
+- Each stage's session is named `<task>-<stage>` and sits in the `pipeline` group, so you can attach to it like any other. Approving or rejecting with `--discard` removes the sessions and the worktree.
+
+Tasks live in `~/.clamux/pipeline/tasks/`, and the runner's log in `~/.clamux/pipeline/events.jsonl` (`clamux pipeline log -f`).
+
 ## CLI
 
 <p align="center"><img src="docs/images/cli.png" alt="clamux ls and clamux group ls output" width="760"></p>
@@ -190,6 +266,7 @@ Set in the economy tab (or `economy` in `~/.clamux/config.json`), for clamux ses
 | `clamux card` | the status card `/clamux:status` shows |
 | `clamux handoff <name> [--model <m>] [--yes]` | continue a session in a fresh conversation from a handoff document ([more](#handoff)) |
 | `clamux profile ls\|measure [-A <account>]` | MCP servers and plugins a session loads, and their size in tokens |
+| `clamux pipeline new\|ls\|show\|diff\|approve\|reject\|retry\|rm\|run\|start\|stop\|pipelines\|check\|init` | run tasks through [pipelines](#pipelines); `clamux pipeline help` lists them all |
 | `clamux diagram auto on\|off [<name>]` | ask for a diagram at the end of each turn that edited files |
 | `clamux config [skip-permissions on\|off]` | [settings](#settings) for every session |
 | `clamux clean` | remove status files of sessions that are gone |

@@ -368,3 +368,18 @@ export function scan(now = Date.now()): Index {
   }
   return idx;
 }
+
+/** What one transcript cost (USD at API prices), read from the file now. */
+export function transcriptCost(file: string): number {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return 0;
+  }
+  const e = newEntry("", file, false);
+  for (const line of text.split("\n")) if (line) applyLine(e, line);
+  let cost = 0;
+  for (const d of Object.values(e.days)) for (const m of Object.values(d.models)) cost += m.cost;
+  return cost;
+}
