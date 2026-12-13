@@ -1,4 +1,5 @@
 import path from "node:path";
+import { WORDMARK } from "../logo.js";
 import type { Config } from "../config.js";
 import type { Group } from "../groups.js";
 import type { Row } from "../status.js";
@@ -14,7 +15,7 @@ export const PERIODS = [1, 7, 14, 30];
 
 /** The tab bar: "clamux  sessions  metrics  economy". */
 export function tabBar(tab: Tab): Seg[] {
-  const out: Seg[] = [B("clamux", "cyan"), S("  ")];
+  const out: Seg[] = [...WORDMARK.map((l) => B(l.ch, l.color)), S("  ")];
   for (const t of TABS) out.push(t === tab ? S(` ${t} `, "magenta", { inv: true, bold: true }) : D(` ${t} `), S(" "));
   return out;
 }

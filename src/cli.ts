@@ -8,6 +8,7 @@ import { fmtAge, snapshot, type DisplayState } from "./status.js";
 import { attachSession } from "./attach.js";
 import { childEnv } from "./env.js";
 import { configFile, SETTINGS } from "./paths.js";
+import { logoLines } from "./logo.js";
 import {
   accountEmail, accountMembers, addAccount, capturePane, cleanStale, createSession, defaultClaudeDir, forgetSession,
   groupMembers, cloneSession, killSession, liveSessions, moveSession, readAccounts, readConfig, readGroups, removeAccount, removeGroup, renameSession,
@@ -61,6 +62,12 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
 
 Status comes from lifecycle hooks (loaded per session via \`claude --settings\` for Claude Code,
 and \`~/.gemini/config/hooks.json\` for Antigravity CLI).`;
+
+/** The help text, with the logo above it when printing in color to a terminal. */
+function helpText(): string {
+  if (!process.stdout.isTTY || process.env.NO_COLOR || process.env.TERM === "dumb") return HELP;
+  return `${logoLines().join("\n")}\n\n${HELP}`;
+}
 
 const COLORS: Record<DisplayState, string> = {
   working: "33", waiting: "31;1", idle: "32", starting: "36", dead: "31", ended: "90", "stale?": "35",
@@ -272,7 +279,7 @@ async function main(): Promise<void> {
     const { hostMain } = await import("./host.js");
     return hostMain(name, JSON.parse(fs.readFileSync(configFile(name), "utf8")), SETTINGS);
   }
-  if (cmd === "-h" || cmd === "--help" || cmd === "help") return void console.log(HELP);
+  if (cmd === "-h" || cmd === "--help" || cmd === "help") return void console.log(helpText());
 
   switch (cmd) {
     case "setup": {
