@@ -14,16 +14,20 @@ fs.mkdirSync(bin);
 
 // A `claude` and `agy` shim on PATH that run the fakes. (Windows runs .cmd shims, everything else a shell script.)
 const fake = path.join(root, "test/fake-claude.mjs");
+const fakeCodex = path.join(root, "test/fake-codex.mjs");
 const fakeAgy = path.join(root, "test/fake-agy.mjs");
 if (process.platform === "win32") {
   fs.writeFileSync(path.join(bin, "claude.cmd"), `@"${process.execPath}" "${fake}" %*\r\n`);
+  fs.writeFileSync(path.join(bin, "codex.cmd"), `@"${process.execPath}" "${fakeCodex}" %*\r\n`);
   fs.writeFileSync(path.join(bin, "agy.cmd"), `@"${process.execPath}" "${fakeAgy}" %*\r\n`);
 } else {
   fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${fakeCodex}" "$@"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\nexec "${process.execPath}" "${fakeAgy}" "$@"\n`, { mode: 0o755 });
 }
 
 // Isolate everything the SDK touches: the data dir (HOME) and `claude`.
+process.env.CODEX_HOME = path.join(tmp, "codex-home");
 process.env.HOME = tmp;
 process.env.USERPROFILE = tmp;
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
@@ -781,6 +785,94 @@ describe("Clamux SDK", () => {
     assert.equal(cx.get("ga").live, true); // deleting a group leaves its sessions alone
     assert.equal(throwsCode(() => cx.removeGroup("w")), "NOT_FOUND");
     for (const n of ["ga", "gb"]) { await cx.kill(n); cx.forget(n); }
+  });
+
+  for (const agent of ["codex", "agy"]) {
+    test(`${agent} accounts, metrics and handoff`, async () => {
+      const name = agent + "-account";
+      const a = cx.addAccount(name, { agent });
+      assert.equal(a.agent, agent);
+      assert.equal(fs.existsSync(path.join(a.dir, "settings.json")), false);
+      assert.equal(await code(cx.create("wrong", { agent: "claude", account: name })), "INVALID");
+      cx.setGroup(name, { account: name, dir: tmp });
+      const s = await cx.create(name, { group: name });
+      assert.equal(s.agent, agent);
+      assert.equal(s.account, name);
+      const wait = { timeoutMs: 10000 };
+      await cx.waitForIdle(name, wait);
+      if (agent === "agy") assert.ok((await cx.screen(name)).includes("adc=" + a.dir));
+      const before = await cx.ask(name, "first", wait);
+      if (agent === "codex") assert.ok(before.transcriptPath.startsWith(a.dir));
+      const usage = await cx.usage({ account: name, group: name, agyQuota: agent === "agy" });
+      assert.equal(usage.total.requests, 1);
+      assert.equal(usage.total.cost, 0);
+      assert.ok(usage.total.tokens > 0);
+      assert.equal(usage.unpricedTokens, usage.total.tokens);
+      if (agent === "codex") {
+        assert.equal(usage.total.tokens, 112);
+        assert.equal(usage.total.cachePct, 20);
+        assert.equal(usage.limits[0].five.pct, 22);
+      } else {
+        assert.ok(usage.estimatedTokens > 0);
+        assert.match(usage.agyQuota, /Quota for agy-account 65%/);
+      }
+      const result = await cx.handoff(name, { model: "example" });
+      assert.equal(result.generation, 2);
+      const after = await cx.waitForIdle(name, wait);
+      assert.notEqual(after.sessionId, before.session.sessionId);
+      assert.equal(after.account, name);
+      assert.ok(fs.existsSync(before.transcriptPath));
+      assert.match(await cx.screen(name), /--model example/);
+      assert.equal((await cx.ask(name, "again", wait)).answer, agent + "-answer: again");
+      const updated = await cx.usage({ account: name, group: name });
+      assert.equal(updated.total.requests, 4);
+      if (agent === "codex") assert.ok(Math.abs(updated.total.cost - 0.000385) < 1e-9);
+      await cx.kill(name);
+      assert.equal((await cx.resume(name)).session.account, name);
+      await cx.kill(name);
+      cx.forget(name);
+      cx.removeGroup(name);
+      cx.removeAccount(name);
+    });
+  }
+
+  test("Codex hooks, approval, answers, fork, resume and importing a local rollout", async () => {
+    const wait = { timeoutMs: 8000 };
+    cx.setGroup("code", { dir: tmp, agent: "codex", args: ["-c", "foo=true"] });
+    const s = await cx.create("cdx", { group: "code" });
+    assert.equal(s.agent, "codex");
+    await cx.waitForIdle("cdx", wait);
+    assert.match(await cx.screen("cdx"), /codex args=-c foo=true/);
+    const r = await cx.ask("cdx", "hello", wait);
+    assert.equal(r.answer, "codex-answer: hello");
+    const id = r.session.sessionId;
+    await cx.send("cdx", "ask first");
+    await cx.waitFor("cdx", x => x.state === "waiting", wait);
+    assert.equal(cx.lastAnswer("cdx"), null);
+    await cx.press("cdx", "Enter");
+    await cx.waitForIdle("cdx", wait);
+    assert.equal(cx.lastAnswer("cdx"), "codex-answer: ask first");
+    assert.equal((await cx.clone("cdx", "fork")).forked, true);
+    const fork = await cx.waitForIdle("fork", wait);
+    assert.notEqual(fork.sessionId, id);
+    assert.ok((await cx.screen("fork")).includes("fork " + id));
+    await cx.kill("fork");
+    cx.forget("fork");
+    await cx.kill("cdx");
+    assert.equal((await cx.resume("cdx")).resumed, true);
+    await cx.waitForIdle("cdx", wait);
+    assert.ok((await cx.screen("cdx")).includes("resume " + id + " -c foo=true"));
+    await cx.kill("cdx");
+    cx.forget("cdx");
+    await cx.create("imported", { agent: "codex", sessionId: id });
+    const imported = await cx.waitForIdle("imported", wait);
+    assert.equal(imported.sessionId, id);
+    assert.equal(fs.realpathSync(imported.cwd), fs.realpathSync(tmp));
+    assert.equal((await cx.ask("imported", "no rollout", wait)).answer, "codex-answer: no rollout");
+    assert.equal(cx.lastAnswer("imported"), "codex-answer: no rollout");
+    await cx.kill("imported");
+    cx.forget("imported");
+    cx.removeGroup("code");
   });
 
   test("supports Antigravity CLI (agy / gemini alias) sessions, hooks, transcripts, and --conversation resume", async () => {

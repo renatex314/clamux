@@ -17,6 +17,8 @@ export type { Agent, ContextProfile, Group, HandoffPolicy, Report };
 
 /** Which part of the usage history a report covers. */
 export interface UsageOptions {
+  /** Ask agy for current per-model quotas. */
+  agyQuota?: boolean;
   /** Days back from today (1 = today only, the default). */
   days?: number;
   /** Only this account's conversations ("default" for the default login). */
@@ -46,10 +48,11 @@ export interface GroupSettings {
   profile?: ContextProfile | null;
 }
 
-/** A Claude Code account: a config directory with its own login and conversations. */
+/** A named login. Legacy Claude accounts omit the agent field. */
 export interface AccountInfo {
   name: string;
-  /** Its Claude Code config directory (`CLAUDE_CONFIG_DIR`). */
+  agent?: Agent;
+  /** Agent configuration directory. */
   dir: string;
   /** Who it is logged in as, or null if it has not logged in yet. */
   email: string | null;
@@ -60,21 +63,21 @@ export interface AccountInfo {
 export interface CreateOptions {
   /** Directory the session starts in. Default: the current working directory (with `sessionId`: the conversation's own). */
   dir?: string;
-  /** Continue an existing conversation: a Claude Code session UUID (`claude --resume`), or an agy conversation id. */
+  /** Continue an existing conversation: a Claude Code or Codex session UUID, or an agy conversation id. */
   sessionId?: string;
-  /** CLI backend to run: `"claude"` (default) or `"agy"` (`"gemini"` is accepted as an alias for `"agy"`). */
+  /** CLI backend to run: `"claude"` (default), `"codex"` or `"agy"` (`"gemini"` is accepted as an alias for `"agy"`). */
   agent?: Agent | "gemini";
   /** Desktop notification when the session goes idle or needs you. Default: the group's, else false (the CLI/TUI default to true). */
   notify?: boolean;
   /** Put the session in this group; the group's defaults fill in `dir`, `notify`, `agent`, `args` and `account` when they are left out. */
   group?: string;
   /**
-   * Run Claude Code under this account (see `addAccount`). Default: the group's, else - when called from inside a
+   * Run the agent under this account (see `addAccount`). Default: the group's, else - when called from inside a
    * clamux session, e.g. by its agent through MCP - that session's account, else your default Claude login. `""`
    * picks the default login.
    */
   account?: string;
-  /** Extra arguments passed to the agent CLI (`claude` or `agy`), e.g. ["--model", "opus"]. */
+  /** Extra arguments passed to the agent CLI (`claude`, `codex` or `agy`), e.g. ["--model", "opus"]. */
   claudeArgs?: string[];
   /** Alias for `claudeArgs`. */
   args?: string[];
@@ -95,11 +98,11 @@ export interface SendOptions {
 
 export interface AskResult {
   session: Session;
-  /** Claude's final reply to this prompt as plain text, read from the transcript. Null if it could not be read. */
+  /** The agent's final reply to this prompt as plain text, read from the transcript. Null if it could not be read. */
   answer: string | null;
   /** The visible screen after Claude finished (the whole interface, not just the reply). */
   screen: string;
-  /** Claude Code's transcript file for this session, if the hooks have reported it. */
+  /** The agent's transcript file for this session, if the hooks have reported it. */
   transcriptPath: string | null;
 }
 
@@ -145,7 +148,7 @@ export class Clamux {
     return this.list().find((s) => s.name === name);
   }
 
-  /** Starts a new detached session (`claude` by default, or `agy` when `opts.agent` is `"agy"` / `"gemini"`). */
+  /** Starts a new detached session (`claude` by default, or the CLI chosen when `opts.agent` is `"codex"` / `"agy"` / `"gemini"`). */
   async create(name: string, opts: CreateOptions = {}): Promise<Session> {
     unwrap(await createSession(name, opts.dir, {
       notify: opts.notify,
@@ -236,9 +239,9 @@ export class Clamux {
     );
     const screen = await this.screen(name);
     // The hook that reports "idle" can fire a moment before Claude's last transcript line is flushed.
-    let answer: string | null = null;
+    let answer = session.agent === "codex" ? readStatus(name)?.codexReply ?? null : null;
     const giveUp = Math.min(Date.now() + ANSWER_GRACE_MS, opts.timeoutMs === undefined ? Infinity : sentAt * 1000 + opts.timeoutMs);
-    while (session.transcriptPath) {
+    while (answer === null && session.transcriptPath) {
       answer = lastAnswer(session.transcriptPath, sentAt * 1000 - 1000);
       if (answer !== null || Date.now() >= giveUp || opts.signal?.aborted) break;
       await sleep(100, opts.signal);
@@ -254,12 +257,13 @@ export class Clamux {
   }
 
   /**
-   * Claude's most recent reply in this session, read from its transcript (null if it has not answered yet).
+   * The agent's most recent reply in this session, read from its transcript (null if it has not answered yet).
    * Unlike `screen`, this is the reply text alone, without the interface around it.
    */
   lastAnswer(name: string): string | null {
-    const path = this.require(name).transcriptPath;
-    return path ? lastAnswer(path) : null;
+    const { agent, transcriptPath } = this.require(name);
+    const reply = agent === "codex" ? readStatus(name)?.codexReply : null;
+    return reply ?? (transcriptPath ? lastAnswer(transcriptPath) : null);
   }
 
   /** Yields every state change (including sessions appearing) until `signal` aborts. */
@@ -347,20 +351,20 @@ export class Clamux {
     unwrap(removeGroup(name));
   }
 
-  /** Claude Code accounts other than the default one. */
+  /** Agent accounts other than the default one. */
   accounts(): AccountInfo[] {
     const users = accountMembers();
     return Object.entries(readAccounts())
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, a]) => ({ name, dir: a.dir, email: accountEmail(a.dir), sessions: (users.get(name) ?? []).sort() }));
+      .map(([name, a]) => ({ name, dir: a.dir, ...(a.agent && a.agent !== "claude" ? { agent: a.agent, email: null } : { email: accountEmail(a.dir) }), sessions: (users.get(name) ?? []).sort() }));
   }
 
   /**
-   * Adds a Claude Code account: its own config directory (`dir`, or a new one under ~/.clamux/accounts). A new
+   * Adds a named agent account: its own config directory (`dir`, or a new one under ~/.clamux/accounts). A new
    * directory shares the default account's settings, skills, agents, commands, plugins and MCP servers unless
    * `share` is false. It still has to log in once: run `clamux account login <name>` in a terminal.
    */
-  addAccount(name: string, opts: { dir?: string; share?: boolean } = {}): AccountInfo {
+  addAccount(name: string, opts: { dir?: string; share?: boolean; agent?: Agent | "gemini" } = {}): AccountInfo {
     const r = addAccount(name, opts);
     if (!r.ok) throw new ClamuxError(r.code, r.error);
     return this.accounts().find((a) => a.name === name) as AccountInfo;
@@ -382,7 +386,9 @@ export class Clamux {
    */
   async usage(opts: UsageOptions = {}): Promise<Report> {
     const { buildReport } = await import("./usage/report.js");
-    return buildReport({ period: opts.days ?? 1, account: opts.account ?? null, group: opts.group ?? null });
+    const r = buildReport({ period: opts.days ?? 1, account: opts.account ?? null, group: opts.group ?? null });
+    if (opts.agyQuota) r.agyQuota = await (await import("./usage/quota.js")).agyQuota(opts.account);
+    return r;
   }
 
   /**

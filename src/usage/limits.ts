@@ -151,6 +151,9 @@ export function dailyPeaks(account: string | undefined, sinceMs: number, dayKey:
 
 /** What the status line last saw of a clamux session. */
 export interface Live {
+  agent?: "codex" | "agy";
+  estimated?: boolean;
+  initialCtx?: number;
   t: number;
   name: string;
   account: string;
@@ -185,7 +188,10 @@ export function removeLive(name: string): void {
 
 /** Which clamux session (and group) a conversation belonged to, by session id: lets reports filter by group. */
 const OWNERS = () => path.join(USAGE_DIR, "owners.json");
-export interface Owner { name: string; group: string | null; account: string }
+export interface Owner {
+  name: string; group: string | null; account: string;
+  agent?: "codex" | "agy"; file?: string; cwd?: string;
+}
 
 export function readOwners(): Record<string, Owner> {
   try {
@@ -198,7 +204,7 @@ export function readOwners(): Record<string, Owner> {
 export function recordOwner(sessionId: string, o: Owner): void {
   const all = readOwners();
   const cur = all[sessionId];
-  if (cur && cur.name === o.name && cur.group === o.group && cur.account === o.account) return;
+  if (cur && cur.name === o.name && cur.group === o.group && cur.account === o.account && cur.file === o.file) return;
   all[sessionId] = o;
   atomicWrite(OWNERS(), JSON.stringify(all));
 }

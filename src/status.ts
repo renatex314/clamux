@@ -17,6 +17,8 @@ export interface Status {
   cwd?: string | null;
   session_id?: string | null;
   transcript_path?: string | null;
+  /** Codex may supply a final reply without a readable rollout. Cleared at the next prompt. */
+  codexReply?: string | null;
   /** The agent finished a turn that nobody has looked at yet (attach, dashboard preview, ask). */
   unread?: boolean;
   /** The current turn edited files (for the automatic diagram at its end). */

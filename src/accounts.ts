@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Agent } from "./saved.js";
 import { HOME_DIR } from "./paths.js";
 
 /**
@@ -8,6 +9,8 @@ import { HOME_DIR } from "./paths.js";
  * `.claude.json` and conversations. Sessions without an account use the default one (`~/.claude`).
  */
 export interface Account {
+  /** Absent in legacy Claude registrations. */
+  agent?: Agent;
   dir: string;
 }
 
@@ -87,4 +90,14 @@ export function shareDefaults(dir: string): string[] {
     shared.push("MCP servers");
   }
   return shared;
+}
+
+/** Select a login in the child only. Google ADC profiles are managed by gcloud. */
+export function accountEnv(agent: Agent, dir: string): Record<string, string> {
+  if (agent === "codex") return { CODEX_HOME: dir };
+  if (agent === "agy") return {
+    AGY_ADC_AUTH: "true", CLOUDSDK_CONFIG: dir,
+    GOOGLE_APPLICATION_CREDENTIALS: path.join(dir, "application_default_credentials.json"),
+  };
+  return { CLAUDE_CONFIG_DIR: dir };
 }

@@ -107,7 +107,7 @@ function modeSequences(m: { bracketedPasteMode: boolean; applicationCursorKeysMo
   return out;
 }
 
-/** Runs one session: owns the Claude Code pty and a virtual screen, and serves clients on a socket. */
+/** Runs one session: owns the agent pty and a virtual screen, and serves clients on a socket. */
 export async function runHost(name: string, cfg: HostConfig, settingsPath: string): Promise<void> {
   // Fixed for the life of the host; the session's current name is kept under it (see identity.ts), so the agent's
   // hooks and tools still find the session after a rename.
@@ -127,13 +127,14 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
   term.loadAddon(serializer);
 
   const isAgy = cfg.agent === "agy";
-  const agyArgs = cfg.claudeArgs.includes("--dangerously-skip-permissions")
-    ? cfg.claudeArgs
-    : ["--dangerously-skip-permissions", ...cfg.claudeArgs];
-  const agentCmd = isAgy ? "agy" : "claude";
-  const resolved = resolveCommand(agentCmd, isAgy ? agyArgs : ["--settings", cfg.settings ?? settingsPath, ...cfg.claudeArgs], cfg.cwd);
+  const agentCmd = cfg.agent ?? "claude";
+  let agentArgs = cfg.claudeArgs;
+  if (agentCmd === "claude") agentArgs = ["--settings", cfg.settings ?? settingsPath, ...agentArgs];
+  if (isAgy && !agentArgs.includes("--dangerously-skip-permissions")) agentArgs = ["--dangerously-skip-permissions", ...agentArgs];
+  const resolved = resolveCommand(agentCmd, agentArgs, cfg.cwd);
   if (!resolved) {
-    throw new Error(`'${agentCmd}' was not found on PATH (is ${isAgy ? "Antigravity CLI" : "Claude Code"} installed?)`);
+    const label = { claude: "Claude Code", codex: "Codex CLI", agy: "Antigravity CLI" };
+    throw new Error(`'${agentCmd}' was not found on PATH (is ${label[agentCmd]} installed?)`);
   }
   const { file, args } = resolved;
   const ptyOpts = {
@@ -380,7 +381,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
 
   // Automatic handoff (a group setting): when a turn ends with a large context, or the session has sat idle past the
   // prompt cache lifetime. `clamux handoff --auto` checks the policy and the context again before doing anything.
-  if (!isAgy) {
+  {
     let last = readStatus(name)?.state;
     let triedFor = 0;
     setInterval(() => {
@@ -422,7 +423,7 @@ function wantsAutoHandoff(name: string, endedTurn: boolean, st: Status): boolean
   const ctx = live.ctx;
   const at = h.at;
   const due = endedTurn ? h.mode === "auto" && ctx >= at : h.idle === true && ctx >= at / 2;
-  return due && grewSinceStart(ctx, at, st.transcript_path ?? live.transcriptPath);
+  return due && grewSinceStart(ctx, at, st.transcript_path ?? live.transcriptPath, live.initialCtx);
 }
 
 /** Entry point of `clamux host <name>`: any failure is written where `createSession` will find it. */

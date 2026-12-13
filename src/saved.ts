@@ -2,12 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { SAVED_DIR } from "./paths.js";
 
-export type Agent = "claude" | "agy";
+export type Agent = "claude" | "codex" | "agy";
 
 export function parseAgent(v?: string): Agent {
   if (!v || v === "claude") return "claude";
+  if (v === "codex") return v;
   if (v === "agy" || v === "gemini") return "agy";
-  throw new Error(`unknown agent '${v}' (expected 'claude', 'agy', or 'gemini')`);
+  throw new Error(`unknown agent '${v}' (expected 'claude', 'codex', 'agy', or 'gemini')`);
 }
 
 /** What it takes to bring a session back: where it ran, how it was started, and which conversation it held. */

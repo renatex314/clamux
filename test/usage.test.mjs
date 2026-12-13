@@ -21,6 +21,7 @@ if (process.platform === "win32") {
   fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
 }
 for (const k of ["CLAMUX_NAME", "CLAMUX_ID", "CLAMUX_NOTIFY", "CLAMUX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDECODE"]) delete process.env[k];
+process.env.CODEX_HOME = path.join(tmp, ".codex");
 process.env.HOME = tmp;
 process.env.USERPROFILE = tmp;
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;

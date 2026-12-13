@@ -1,5 +1,7 @@
 /** Variables that identify the *running* Claude Code instance. A session clamux starts must not inherit them. */
 const PARENT_INSTANCE_VARS = [
+  "CODEX_THREAD_ID",
+  "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
   "CLAUDECODE",
   "CLAUDE_PID",
   "CLAUDE_CODE_BRIDGE_SESSION_ID",

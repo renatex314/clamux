@@ -181,10 +181,14 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     return n;
   });
   const [mode, setMode] = useState<Mode>({ kind: "list" });
+  const nextAgent = (a: Agent): Agent => a === "claude" ? "codex" : a === "codex" ? "agy" : "claude";
   const [newAgent, setNewAgent] = useState<Agent>("claude");
   // The Claude Code account a new session runs under; null is the default login.
   const [newAccount, setNewAccount] = useState<string | null>(null);
-  const [accountNames] = useTick(() => Object.keys(readAccounts()).sort());
+  const [accounts] = useTick(readAccounts);
+  const accountNames = Object.keys(accounts).sort();
+  const availableAccounts = accountNames.filter(n => (accounts[n]?.agent ?? "claude") === newAgent);
+  const selectedAccount = newAccount && availableAccounts.includes(newAccount) ? newAccount : null;
   const [input, setInput] = useState("");
   const [msg, setMsg] = useState("");
   // Tabs: sessions (the list), metrics, economy.
@@ -196,6 +200,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const [groupFilter, setGroupFilter] = useState<string | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [loading, setLoading] = useState(false);
+  const [quota, setQuota] = useState<{ account: string | null; text: string } | null>(null);
   const [reportTick, setReportTick] = useState(0);
   const [mSel, setMSel] = useState(0);
   const [eSel, setESel] = useState(0);
@@ -379,7 +384,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
         setMsg(""); return setMode({ kind: "keys", name: sel.name });
       }
       if (ch === "C" && sel) {
-        if (sel.agent !== "claude") return setMsg("agy sessions cannot be cloned");
+        if (sel.agent === "agy") return setMsg("agy sessions cannot be cloned");
         setMsg(""); setInput(""); return setMode({ kind: "clone", name: sel.name });
       }
       if (ch === "," && sel) { // tmux's rename key
@@ -444,10 +449,10 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
       }
     } else {
       if (key.tab && (mode.kind === "new-name" || mode.kind === "new-id")) {
-        setNewAgent((a) => (a === "claude" ? "agy" : "claude"));
-      } else if ((key.upArrow || key.downArrow) && (mode.kind === "new-name" || mode.kind === "new-id") && accountNames.length) {
-        const choices = [null, ...accountNames];
-        const at = Math.max(0, choices.indexOf(newAccount));
+        setNewAgent(nextAgent);
+      } else if ((key.upArrow || key.downArrow) && (mode.kind === "new-name" || mode.kind === "new-id") && availableAccounts.length) {
+        const choices = [null, ...availableAccounts];
+        const at = Math.max(0, choices.indexOf(selectedAccount));
         setNewAccount(choices[(at + (key.upArrow ? -1 : 1) + choices.length) % choices.length] ?? null);
       } else if (key.escape) {
         toList("cancelled");
@@ -486,11 +491,10 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const openHandoff = (name: string) => {
     const row = rows.find((r) => r.name === name);
     if (!row?.live) return setMsg(`'${name}' is not running`);
-    if (row.agent !== "claude") return setMsg("handoff works with Claude Code sessions");
     if (row.state !== "idle") return setMsg(`'${name}' is ${row.state}: a handoff happens between turns`);
     const pol = handoffPolicyFor(row.group);
     setMsg("");
-    setMode({ kind: "handoff", name, phase: "ask", doc: null, model: null, switchTo: pol.model ?? "sonnet" });
+    setMode({ kind: "handoff", name, phase: "ask", doc: null, model: null, switchTo: pol.model ?? (row.agent === "claude" ? "sonnet" : null) });
   };
 
   const handoffKeys = (ch: string, key: Key) => {
@@ -603,6 +607,13 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     if (ch === "j") return setScroll((v) => v + 1);
     if (ch === "k") return setScroll((v) => Math.max(0, v - 1));
     if (tab === "metrics") {
+      if (ch === "u") {
+        setScroll(0);
+        setQuota({ account: acctFilter, text: "Checking quotas..." });
+        void import("./usage/quota.js").then(async ({ agyQuota }) =>
+          setQuota({ account: acctFilter, text: await agyQuota(acctFilter) }));
+        return;
+      }
       if (ch === "g") {
         const all = [null, ...groupNames];
         return setGroupFilter(all[(all.indexOf(groupFilter) + 1) % all.length] ?? null);
@@ -651,7 +662,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const start = async (name: string, group: string | null, dir: string | undefined, sessionId?: string) => {
     setMsg(`starting '${name}' (${newAgent})...`);
     const notify = (group ? groups[group]?.notify : undefined) ?? true;
-    const account = newAgent === "claude" ? newAccount ?? "" : ""; // "" picks the default login over the group's
+    const account = selectedAccount ?? ""; // "" picks the default login over the group's
     const r = await createSession(name, dir, { notify, agent: newAgent, sessionId, group: group ?? undefined, account });
     if (r.ok) setSelName(name);
     toList(r.ok ? `started '${name}' (${newAgent}) - Enter to attach` : r.error);
@@ -703,8 +714,8 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     }
   };
 
-  const accountTag = newAgent === "claude" && accountNames.length ? ` (account: ${newAccount ?? "default"})` : "";
-  const accountKeys = newAgent === "claude" && accountNames.length ? ", ↑↓: account" : "";
+  const accountTag = availableAccounts.length ? ` (account: ${selectedAccount ?? "default"})` : "";
+  const accountKeys = availableAccounts.length ? ", ↑↓: account" : "";
   const leftW = Math.min(cols >= 140 ? 62 : 48, Math.max(30, Math.floor(cols * 0.38)));
   // Context and cost columns in the list when it is wide enough.
   const wideList = leftW >= 50;
@@ -734,10 +745,10 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
   const W = Math.max(60, cols - 1);
   let view: Line[] = [];
   if (tab !== "sessions") {
-    if (!report) view = [[{ t: loading ? "reading Claude Code transcripts..." : "no data", dim: true }]];
+    if (!report) view = [[{ t: loading ? "reading agent transcripts..." : "no data", dim: true }]];
     else if (tab === "metrics") {
       view = metricsLines({
-        report, rows, lives, cols: W, now: Date.now(), accounts: accountNames, groups: groupNames,
+        report: quota?.account === acctFilter ? { ...report, agyQuota: quota.text } : report, rows, lives, cols: W, now: Date.now(), accounts: accountNames, groups: groupNames,
         threshold: (g) => handoffPolicyFor(g).at, sel: Math.min(mSel, Math.max(0, liveRows.length - 1)),
       });
     } else {
@@ -847,7 +858,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
                 <Text wrap="truncate-end">
                   <Text bold color="cyan">folder for '{mode.name}'</Text>
                   {mode.group ? <Text color="blue">  in {mode.group}</Text> : null}
-                  {newAccount && newAgent === "claude" ? <Text color="magenta">  as {newAccount}</Text> : null}
+                  {selectedAccount ? <Text color="magenta">  as {selectedAccount}</Text> : null}
                   <Text dimColor>  [{newAgent}, Tab: switch]</Text>
                 </Text>
                 <DirPicker
@@ -855,7 +866,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
                   start={pickerGroup?.dir ?? process.cwd()} height={bodyH - 3} active
                   onPick={(dir) => void start(mode.name, mode.group, dir)}
                   onCancel={() => toList("cancelled")}
-                  onTab={() => setNewAgent((a) => (a === "claude" ? "agy" : "claude"))}
+                  onTab={() => setNewAgent(nextAgent)}
                 />
               </>
             ) : mode.kind === "group-dir" ? (
@@ -869,7 +880,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
                   start={editing?.dir ?? process.cwd()} height={bodyH - 3} active
                   onPick={(dir) => { setMode({ kind: "group-notify", name: mode.name, dir }); }}
                   onCancel={() => toList("cancelled")}
-                  onTab={() => setNewAgent((a) => (a === "claude" ? "agy" : "claude"))}
+                  onTab={() => setNewAgent(nextAgent)}
                 />
               </>
             ) : selGroup ? (
@@ -927,7 +938,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
         {mode.kind === "list" && tab !== "sessions" && tab !== "pipeline" && (
           <Text dimColor wrap="truncate-end">
             {tab === "metrics"
-              ? "⇥ tabs  ←→ period  a account  g group  ↑↓ session  ⏎ attach  h handoff  v diagram  j/k PgUp/PgDn scroll  e export CSV  r refresh  q quit"
+              ? "⇥ tabs  ←→ period  a account  u agy quota  g group  ↑↓ session  ⏎ attach  h handoff  v diagram  j/k PgUp/PgDn scroll  e export CSV  r refresh  q quit"
               : "⇥ tabs  ↑↓ choose  space on/off  p context profiles  m measure MCP/plugins  ←→ period  a account  j/k scroll  r refresh  q quit"}
           </Text>
         )}
@@ -980,7 +991,7 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
                 : mode.kind === "new-name"
                   ? `new ${newAgent} session${mode.group ? ` in '${mode.group}'` : ""}${accountTag}${mode.then === "id" ? ", continuing a conversation" : ""} - name (Tab: agent${accountKeys}): `
                   : mode.kind === "new-id"
-                    ? `${newAgent === "agy" ? "agy conversation id" : "Claude session id (UUID)"} for '${mode.name}'${accountTag} (Tab: agent${accountKeys}): `
+                    ? `${newAgent === "agy" ? "agy conversation id" : newAgent === "codex" ? "Codex session id (UUID)" : "Claude session id (UUID)"} for '${mode.name}'${accountTag} (Tab: agent${accountKeys}): `
                     : `prompt for '${mode.name}': `}
             </Text>
             <TextInput value={input} onChange={setInput} onSubmit={submit} />

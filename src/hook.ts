@@ -18,6 +18,8 @@ interface Payload {
   message?: string;
   notification_type?: string;
   transcript_path?: string;
+  agent_id?: string;
+  last_assistant_message?: string;
   /** SessionStart: startup, resume, clear, compact. */
   source?: string;
   /** SessionEnd: clear, logout, prompt_input_exit, other... */
@@ -33,9 +35,10 @@ interface Payload {
 
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
-/** Entry point Claude Code or Antigravity CLI invokes on each event. Must never fail or block the session. */
+/** Entry point the agent invokes on each event. Must never fail or block the session. */
 export async function runHook(eventArg?: string): Promise<void> {
-  const isAgy = Boolean(eventArg);
+  const isCodex = eventArg === "codex";
+  const isAgy = !isCodex && Boolean(eventArg);
   let output: unknown = null;
   try {
     const name = selfName();
@@ -44,10 +47,12 @@ export async function runHook(eventArg?: string): Promise<void> {
       return;
     }
     const p = JSON.parse(fs.readFileSync(0, "utf8")) as Payload;
+    const saved = isCodex ? readSaved(name) : null;
+    if (isCodex && (saved?.agent !== "codex" || p.agent_id || p.source === "compact")) return;
     const event = p.hook_event_name ?? eventArg;
     const sessionId = p.session_id ?? p.conversationId ?? null;
     const cwd = p.cwd ?? p.workspacePaths?.[0] ?? null;
-    const transcriptPath = p.transcript_path ?? p.transcriptPath ?? null;
+    const transcriptPath = p.transcript_path ?? p.transcriptPath ?? (saved && sessionId === saved.sessionId ? saved.transcriptPath : null);
     const toolName = p.tool_name ?? p.toolCall?.name ?? null;
     const cur = readStatus(name);
     let fields: { state: HookState } & Partial<Status>;
@@ -64,7 +69,7 @@ export async function runHook(eventArg?: string): Promise<void> {
       case "PreToolUse": fields = { state: "working", tool: toolName, ...(toolName && EDIT_TOOLS.has(toolName) ? { edited: true } : {}) }; break;
       case "PostToolUse": {
         fields = { state: "working", tool: isAgy ? toolName : null };
-        if (isAgy) break;
+        if (isAgy || isCodex) break;
         const started = backgroundTask(p, transcriptPath);
         if (started) fields.bg = [...(cur?.bg ?? []), started];
         else if (toolName === "TaskStop" && cur?.bg?.length) fields.bg = withoutStopped(cur.bg, p.tool_input ?? {});
@@ -72,6 +77,12 @@ export async function runHook(eventArg?: string): Promise<void> {
         if (jobs) fields.jobs = jobs;
         break;
       }
+      case "PermissionRequest":
+        fields = { state: "waiting", tool: toolName, message: p.message ?? toolName ?? "Permission requested" };
+        break;
+      case "Interrupt":
+        fields = { state: "idle", tool: null, unread: false };
+        break;
       case "Notification":
         // Claude also pings after sitting idle; that is not "needs attention".
         if (cur?.state === "idle" || p.notification_type === "idle_prompt") return;
@@ -96,14 +107,27 @@ export async function runHook(eventArg?: string): Promise<void> {
         return;
     }
 
+    if (isCodex && (event === "UserPromptSubmit" || event === "SessionStart" || event === "Stop")) {
+      fields.codexReply = event === "Stop" && typeof p.last_assistant_message === "string" &&
+        (!transcriptPath || !fs.existsSync(transcriptPath)) ? p.last_assistant_message : null;
+    }
     writeStatus(name, {
       session_id: sessionId, cwd, transcript_path: transcriptPath, ...fields,
     });
     // Keep the saved record pointing at the conversation the CLI currently holds (it changes on /clear).
     if (sessionId) updateSaved(name, { sessionId, transcriptPath });
+    if ((isCodex || isAgy) && event === "Stop" && transcriptPath && sessionId) {
+      const sv = saved ?? readSaved(name);
+      if (sv?.agent === "codex" || sv?.agent === "agy") {
+        const { recordAgentUsage } = await import("./usage/scan.js");
+        recordAgentUsage(transcriptPath, {
+          agent: sv.agent, sessionId, account: sv.account ?? "default", cwd: sv.cwd,
+        }, name, sv.group ?? null);
+      }
+    }
     // Notifications are sent by the session host, which sees this status change: a hook process is gone
     // within milliseconds, before a slow notifier (PowerShell on Windows) has shown anything.
-    if (!isAgy) output = await answer(name, event, p, cur);
+    if (!isAgy && !isCodex) output = await answer(name, event, p, cur);
   } catch {
     // swallow: a status hook must never disturb the session
   }

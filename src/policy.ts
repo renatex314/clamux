@@ -54,6 +54,6 @@ export function startingContext(transcriptPath: string | null | undefined): numb
  * Whether the conversation grew enough since it started for a handoff to pay: a new conversation starts from about
  * the same point (system prompt, tools, CLAUDE.md files), so one that only carries that would hand off over and over.
  */
-export function grewSinceStart(ctx: number, at: number, transcriptPath: string | null | undefined): boolean {
-  return ctx - (startingContext(transcriptPath) ?? 0) >= at / 4;
+export function grewSinceStart(ctx: number, at: number, transcriptPath: string | null | undefined, initialCtx?: number): boolean {
+  return ctx - (initialCtx ?? startingContext(transcriptPath) ?? 0) >= at / 4;
 }

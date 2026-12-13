@@ -61,7 +61,7 @@ const OPS = {
   press: z.strictObject({ name, keys: z.array(z.enum(PRESS_KEYS)).min(1).max(MAX_PRESS_KEYS) }),
   // Only these four (ADR 0002 §4): never claudeArgs/args, sessionId, account, notify or any flag.
   create: z.strictObject({
-    name, group: name.optional(), dir: z.string().min(1).max(4096).optional(), agent: z.enum(["claude", "agy", "gemini"]).optional(),
+    name, group: name.optional(), dir: z.string().min(1).max(4096).optional(), agent: z.enum(["claude", "codex", "agy", "gemini"]).optional(),
   }),
   kill: z.strictObject({ name }),
   resume: z.strictObject({ name }),
@@ -71,7 +71,7 @@ const OPS = {
 } as const;
 type Op = keyof typeof OPS;
 type Args = { name?: string; text?: string; force?: boolean; keys?: string[]; group?: string; dir?: string;
-  agent?: "claude" | "agy" | "gemini"; to?: string; states?: boolean; screen?: string | null };
+  agent?: "claude" | "codex" | "agy" | "gemini"; to?: string; states?: boolean; screen?: string | null };
 /** Ops worth a line in the audit log even when they succeed (reads are logged only when they fail). */
 const AUDITED = new Set<Op>(["markRead", "send", "press", "create", "kill", "resume", "rename", "subscribe", "unsubscribe"]);
 

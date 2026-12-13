@@ -12,12 +12,15 @@ const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 
 const fake = path.join(root, "test/fake-claude.mjs");
+const fakeCodex = path.join(root, "test/fake-codex.mjs");
 const fakeAgy = path.join(root, "test/fake-agy.mjs");
 if (process.platform === "win32") {
   fs.writeFileSync(path.join(bin, "claude.cmd"), `@"${process.execPath}" "${fake}" %*\r\n`);
+  fs.writeFileSync(path.join(bin, "codex.cmd"), `@"${process.execPath}" "${fakeCodex}" %*\r\n`);
   fs.writeFileSync(path.join(bin, "agy.cmd"), `@"${process.execPath}" "${fakeAgy}" %*\r\n`);
 } else {
   fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${fakeCodex}" "$@"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\nexec "${process.execPath}" "${fakeAgy}" "$@"\n`, { mode: 0o755 });
 }
 
@@ -37,7 +40,7 @@ describe("clamux MCP server", () => {
       command: process.execPath,
       args: [path.join(root, "dist/cli.js"), "mcp"],
       env: {
-        ...process.env, HOME: tmp, USERPROFILE: tmp, PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+        ...process.env, CODEX_HOME: path.join(tmp, ".codex"), HOME: tmp, USERPROFILE: tmp, PATH: `${bin}${path.delimiter}${process.env.PATH}`,
         CLAMUX_CLI: path.join(root, "dist/cli.js"), FAKE_WORK_MS: "2000",
       },
     }));
@@ -115,6 +118,16 @@ describe("clamux MCP server", () => {
     await call("kill_session", { name: "m" });
     assert.match((await call("forget_session", { name: "m" })).text, /Forgot/);
     assert.deepEqual(JSON.parse((await call("list_sessions")).text), []);
+  });
+
+  test("create_session and ask work with Codex", async () => {
+    const r = await call("create_session", { name: "cdx", dir: tmp, agent: "codex" });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(JSON.parse(r.text).agent, "codex");
+    const ans = await call("ask", { name: "cdx", prompt: "hello" });
+    assert.equal(ans.text, "codex-answer: hello");
+    await call("kill_session", { name: "cdx" });
+    await call("forget_session", { name: "cdx" });
   });
 
   test("create_session and ask work with agent='agy' (or 'gemini')", async () => {

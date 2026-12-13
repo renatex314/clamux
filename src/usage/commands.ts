@@ -31,7 +31,7 @@ export function saveSummary(r: Report): void {
   }
 }
 
-export function runStats(args: string[]): void {
+export async function runStats(args: string[]): Promise<void> {
   const { values } = parseArgs({
     args,
     options: {
@@ -40,6 +40,7 @@ export function runStats(args: string[]): void {
       group: { type: "string", short: "g" },
       json: { type: "boolean" },
       refresh: { type: "boolean" },
+      "agy-quota": { type: "boolean" },
     },
   });
   const days = values.days ? Number(values.days) : 1;
@@ -47,6 +48,7 @@ export function runStats(args: string[]): void {
   if (values.account && values.account !== "default" && !readAccounts()[values.account]) die(`no account '${values.account}' (clamux account ls)`);
   if (values.group && !readGroups()[values.group]) die(`no group '${values.group}'`);
   const r = buildReport({ period: days, account: values.account ?? null, group: values.group ?? null });
+  if (values["agy-quota"]) r.agyQuota = await (await import("./quota.js")).agyQuota(values.account);
   if (!values.account && !values.group) saveSummary(r);
   if (values.refresh) return; // run in the background by the status line
   if (values.json) return void console.log(JSON.stringify(r, null, 2));
@@ -58,7 +60,7 @@ export function runCard(args: string[]): void {
   const { values } = parseArgs({ args, options: { color: { type: "boolean" } } });
   const name = selfName() ?? null;
   const me = name ? readLive(name) : null;
-  const account = (name && readSaved(name)?.account) || "default";
+  const account = (name && readSaved(name)?.account) || (me?.agent === "codex" ? "codex.default" : "default");
   const now = Date.now();
   let report: Report | null = null;
   try {
@@ -81,6 +83,7 @@ export async function runProfile(args: string[]): Promise<void> {
   const { values } = parseArgs({ args: rest, options: { account: { type: "string", short: "A" }, dir: { type: "string" } } });
   const acct = values.account && values.account !== "default" ? readAccounts()[values.account] : undefined;
   if (values.account && values.account !== "default" && !acct) die(`no account '${values.account}' (clamux account ls)`);
+  if (acct?.agent && acct.agent !== "claude") die("context profiles require a Claude account");
   const configDir = acct?.dir ?? defaultClaudeDir();
   const cwd = values.dir ?? process.cwd();
   const paint = painter(Boolean(process.stdout.isTTY));
@@ -161,7 +164,7 @@ export async function runHandoff(args: string[]): Promise<void> {
     const live = readLive(name);
     if (policy.mode === "off" || (policy.mode !== "auto" && !policy.idle)) return;
     if (handoffRunning(name) || !live || live.ctx < policy.at / 2) return;
-    if (!grewSinceStart(live.ctx, policy.at, readStatus(name)?.transcript_path ?? live.transcriptPath)) return;
+    if (!grewSinceStart(live.ctx, policy.at, readStatus(name)?.transcript_path ?? live.transcriptPath, live.initialCtx)) return;
   }
   const live = readLive(name);
   if (live && !values.auto) {

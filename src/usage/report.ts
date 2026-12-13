@@ -4,6 +4,10 @@ import { dayKey, scan, type DayAgg, type FileEntry, type Index } from "./scan.js
 
 /** Everything the metrics and economy views show, for one period. */
 export interface Report {
+  agyQuota?: string;
+  /** Usage without a matching price table. Excluded from dollar totals. */
+  unpricedTokens: number;
+  estimatedTokens: number;
   generatedAt: number;
   /** Days covered by the per-project / per-model / per-tool breakdowns (1 = today). */
   period: number;
@@ -54,14 +58,15 @@ function addDay(t: Totals & { cr?: number; prompt?: number }, d: DayAgg): void {
     t.out += m.out;
     t.requests += m.req;
     t.cr = (t.cr ?? 0) + m.cr;
+    if (m.cost) t.saved += m.saved ?? (m.cr * 1.9 / 1e6);
     t.prompt = (t.prompt ?? 0) + m.input + m.cw + m.cr;
   }
   t.activeS += d.activeS;
 }
 
-function finish(t: Totals & { cr?: number; prompt?: number }, savedPerCr: number): Totals {
+function finish(t: Totals & { cr?: number; prompt?: number }): Totals {
   const { cr = 0, prompt = 0, ...rest } = t;
-  return { ...rest, cachePct: prompt ? (cr / prompt) * 100 : 0, saved: cr * savedPerCr };
+  return { ...rest, cachePct: prompt ? (cr / prompt) * 100 : 0, saved: t.saved };
 }
 
 export interface ReportOptions { period?: number; account?: string | null; group?: string | null; now?: number; index?: Index }
@@ -88,8 +93,6 @@ export function buildReport(opts: ReportOptions = {}): Report {
   for (let i = 0; i < Math.max(14, period); i++) keys.push(dayKey(now - i * 86400_000));
   const inPeriod = new Set(keys.slice(0, period));
   const last7 = keys.slice(0, 7);
-  // Average saving per cache-read token, priced at roughly Sonnet-class input ($2 -> $0.10 = $1.90/M): an estimate.
-  const savedPerCr = 1.9 / 1e6;
 
   const dayTotals = new Map<string, Totals & { cr?: number; prompt?: number; sessions: Set<string> }>();
   const total: Totals & { cr?: number; prompt?: number } = emptyTotals();
@@ -98,7 +101,7 @@ export function buildReport(opts: ReportOptions = {}): Report {
   const tools = new Map<string, number>();
   const heat = last7.map(() => new Array<number>(24).fill(0)).reverse();
   let hoursToday = new Array<number>(24).fill(0);
-  let subCost = 0;
+  let subCost = 0, unpricedTokens = 0, estimatedTokens = 0;
   const econ = { base: 0, tools: new Map<string, number>(), conv: 0, cwIdle: 0, cw: 0, out: 0 };
   let big = 0, reads = 0, rereads = 0;
   const bases: number[] = [];
@@ -118,6 +121,8 @@ export function buildReport(opts: ReportOptions = {}): Report {
       addDay(total, d);
       let dayCost = 0;
       for (const [m, a] of Object.entries(d.models)) {
+        unpricedTokens += a.unpriced ?? 0;
+        estimatedTokens += a.estimated ?? 0;
         const cur = models.get(m) ?? { cost: 0, tokens: 0, cr: 0, prompt: 0 };
         cur.cost += a.cost; cur.tokens += a.input + a.cw + a.cr + a.out; cur.cr += a.cr; cur.prompt += a.input + a.cw + a.cr;
         models.set(m, cur);
@@ -140,7 +145,7 @@ export function buildReport(opts: ReportOptions = {}): Report {
   const peaks = dailyPeaks(opts.account ?? undefined, now - 15 * 86400_000, dayKey);
   const days: DayRow[] = keys.slice(0, Math.max(14, period)).map((k) => {
     const dt = dayTotals.get(k);
-    const base = dt ? finish(dt, savedPerCr) : emptyTotals();
+    const base = dt ? finish(dt) : emptyTotals();
     return { ...base, date: k, sessions: dt?.sessions.size ?? 0, peak5h: peaks[k] ?? null };
   });
 
@@ -156,16 +161,16 @@ export function buildReport(opts: ReportOptions = {}): Report {
     return { threshold, handoffs: s.handoffs, saving: s.saving * readShare };
   });
 
-  const accounts = opts.account ? [opts.account] : limitAccounts();
+  const accounts = opts.account === "default" ? ["default", "codex.default"] : opts.account ? [opts.account] : limitAccounts();
   return {
-    generatedAt: now,
+    generatedAt: now, unpricedTokens, estimatedTokens,
     period,
     account: opts.account ?? null,
     group: opts.group ?? null,
     days,
     today: days[0]!,
-    total: finish(total, savedPerCr),
-    byProject: [...proj.entries()].map(([name, v]) => ({ name, ...v })).filter((p) => p.cost > 0).sort((a, b) => b.cost - a.cost),
+    total: finish(total),
+    byProject: [...proj.entries()].map(([name, v]) => ({ name, ...v })).filter((p) => p.tokens > 0).sort((a, b) => b.cost - a.cost),
     byModel: [...models.entries()]
       .map(([model, v]) => ({ model, cost: v.cost, tokens: v.tokens, cachePct: v.prompt ? (v.cr / v.prompt) * 100 : 0 }))
       .sort((a, b) => b.cost - a.cost),

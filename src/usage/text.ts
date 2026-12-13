@@ -33,14 +33,16 @@ export function renderStats(r: Report, color: boolean): string {
   const periodName = r.period === 1 ? "today" : `last ${r.period} days`;
   out.push(`${paint.cyan("clamux")} usage · ${periodName} · ${scope}`);
   out.push("");
-  if (r.limits.length === 0) {
-    out.push(paint.dim("Limits: none recorded yet. They come from the status line of clamux sessions (Pro/Max plans)."));
+  if (r.agyQuota) out.push("Antigravity · " + (r.account ?? "default"), r.agyQuota);
+  if (r.limits.length === 0 && !r.agyQuota) {
+    out.push(paint.dim("No usage windows recorded yet."));
   }
   for (const l of r.limits) out.push(...limitLines(l, paint, now));
   out.push("");
   const t = r.total;
   out.push(`${paint.bold(r.period === 1 ? "Today" : "Period")}  active ${fmtDur(t.activeS)} · cost ${fmtUsd(t.cost)} (${t.requests} requests) · tokens ${fmtTok(t.tokens)} (output ${fmtTok(t.out)}) · cache ${fmtPct(t.cachePct)}`);
-  out.push(paint.dim("Costs are API list prices: on a subscription they show how much of the limit went where, not a bill."));
+  out.push(paint.dim("Dollar totals use standard API pricing for supported models."));
+  if (r.unpricedTokens) out.push(paint.dim(`${fmtTok(r.unpricedTokens)} Codex/agy tokens excluded from dollar totals · ${fmtTok(r.estimatedTokens)} estimated from transcript text`));
   out.push("");
   out.push(paint.bold("Last active days"));
   out.push(paint.dim("day          active  sessions   tokens  cache  5h peak      cost"));
@@ -56,7 +58,7 @@ export function renderStats(r: Report, color: boolean): string {
   };
   out.push("");
   out.push(paint.bold("By project"));
-  out.push(...top(r.byProject.slice(0, 8).map((p) => ({ label: p.name, v: p.cost })), fmtUsd));
+  out.push(...top(r.byProject.slice(0, 8).map((p) => ({ label: p.name, v: p.cost, note: `${fmtTok(p.tokens)} tokens` })), fmtUsd));
   out.push("");
   out.push(paint.bold("By model"));
   out.push(...top(r.byModel.slice(0, 6).map((m) => ({ label: m.model, v: m.cost, note: `${fmtTok(m.tokens)} tokens · cache ${fmtPct(m.cachePct)}` })), fmtUsd));
