@@ -6,7 +6,7 @@
 
 **Run a fleet of Claude Code sessions from one terminal, and drive them from your own code.**
 
-A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude Code and Antigravity CLI (`agy` / Gemini) sessions side by side, and seeing at a glance which ones are working, idle, or waiting for you.
+A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude Code, Codex and Antigravity CLI (`agy` / Gemini) sessions side by side, and seeing at a glance which ones are working, idle, or waiting for you.
 
 [![npm](https://img.shields.io/npm/v/@renatex314/clamux?color=cb3837&logo=npm)](https://www.npmjs.com/package/@renatex314/clamux)
 [![node](https://img.shields.io/node/v/@renatex314/clamux?color=339933&logo=nodedotjs&logoColor=white)](https://nodejs.org)
@@ -25,7 +25,7 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 - **A dashboard with a live preview** of the selected session. Attach to any session with `Enter`, detach with `Ctrl-b d`, or send keys and prompts without leaving the list.
 - **Sessions outlive your terminal.** Each one runs in its own background process. Close the dashboard, reboot, or crash, and `resume` continues the same conversation.
 - **Groups** with defaults for new sessions: the folder they start in, notifications, agent, arguments, and account.
-- **Several Claude accounts** side by side, e.g. personal and work subscriptions, each session under the one you pick.
+- **Several agent accounts** side by side, e.g. personal and work subscriptions, each session under the one you pick.
 - **Desktop notifications** when a session finishes or needs your permission.
 - **Usage limits and cost, in the terminal**: how much of the 5-hour and weekly limits each account has used and when it runs out at the current pace, cost per day, project, model and tool, and where the limit goes. In the dashboard, in a status line inside every clamux session, and as `/clamux:status`.
 - **Ways to spend less of the limit**: a handoff that moves a long conversation into a fresh one, context profiles that load fewer MCP servers and plugins per group, warnings for files read twice, and long command output cut down.
@@ -33,7 +33,7 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 - **Pipelines**: queue a task and agents implement it, your checks run, a second agent reviews it, and it waits for your approval before merging. You define the pipelines in YAML.
 - **A typed SDK**: `ask()` a session something and get Claude's reply as plain text, or `watch()` every state change.
 - **An MCP server**, so Claude Code itself can start sessions and delegate work to them.
-- **Claude Code and Antigravity CLI** (`agy`), natively on macOS, Linux and Windows. No tmux needed.
+- **Claude Code, Codex and Antigravity CLI** (`agy`), natively on macOS, Linux and Windows. No tmux needed.
 
 ## Quick start
 
@@ -51,7 +51,25 @@ clamux ls                               # what is everyone doing?
 clamux attach api                       # jump in (Ctrl-b d to leave)
 ```
 
-Requires Node 20+ and the `claude` CLI (or `agy`) on your PATH. For the SDK, add it to your project instead: `npm install @renatex314/clamux`.
+Requires Node 20+ and `claude`, `codex` or `agy` on your PATH. For the SDK, add it to your project instead: `npm install @renatex314/clamux`.
+
+## Codex CLI
+
+Sign in to Codex first. Run `clamux setup` to register the MCP server, install the usage skill under `~/.agents/skills/clamux`, and add status hooks. You can use Codex without installing Claude.
+
+In Codex, open [`/hooks`](https://developers.openai.com/codex/hooks/), review the clamux commands and trust them, then restart Codex. Until the hooks are trusted, clamux can show a session as `starting` and miss replies. Starting a Codex session also installs the hooks if you skipped setup. They live alongside existing entries in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). Run `clamux setup --remove` to remove the integration.
+
+```bash
+clamux new review -a codex              # attach to an interactive Codex session
+clamux new fix -a codex -d -- -m MODEL  # pass Codex options after --
+clamux group set backend -a codex
+clamux clone review experiment -d       # fork after the first prompt
+clamux new previous -a codex -s <uuid>  # import a local Codex conversation
+```
+
+In the SDK use `cx.create("review", { agent: "codex" })`. In MCP pass `agent: "codex"` to `create_session`. Saved sessions use `codex resume`. Import by UUID looks for a rollout under `$CODEX_HOME/sessions` and reads its working directory.
+
+Claude remains the default. Codex keeps its own sandbox, approvals and login. All three agents support named accounts, usage reports and handoff. The Claude plugin commands and global skip-permissions setting still apply only to Claude.
 
 ## Dashboard
 
@@ -67,8 +85,8 @@ Requires Node 20+ and the `claude` CLI (or `agy`) on your PATH. For the SDK, add
 | `Tab` | switch between the sessions, [metrics and economy](#usage-limits-and-economy) tabs |
 | `h` | hand off the selected session to a fresh conversation (see [Handoff](#handoff)) |
 | `v` | show the diagrams of the selected session (`docs/diagrams/` in its folder, newest first): `↑` `↓` / `PgUp` `PgDn` scroll, `←` `→` pan wide ones, `f` full screen, `[` `]` older/newer |
-| `n` | new session: asks for a name, then opens a folder picker (`↑` `↓` move, `Enter`/`→` open a folder, `Enter` on "✓ use this folder" picks it, `←`/`Backspace` go up, type to filter, or type a path starting with `/` or `~`); while typing the name, `Tab` switches between `claude` and `agy` and `↑` `↓` pick the [account](#accounts) |
-| `u` | new session that continues an existing conversation: asks for a name, then a Claude session UUID (or an agy conversation id); it starts in the directory that conversation ran in |
+| `n` | new session: asks for a name, then opens a folder picker (`↑` `↓` move, `Enter`/`→` open a folder, `Enter` on "✓ use this folder" picks it, `←`/`Backspace` go up, type to filter, or type a path starting with `/` or `~`); while typing the name, `Tab` cycles through `claude`, `codex` and `agy` and `↑` `↓` pick the [account](#accounts) |
+| `u` | new session that continues an existing conversation: asks for a name, then a Claude or Codex session UUID (or an agy conversation id); it starts in the directory that conversation ran in |
 | `i` | send keys: every key (`Esc`, `Ctrl-c`, arrows...) goes to the selected session while the dashboard stays on screen; `Ctrl-b` then `d` stops, `Ctrl-b` `Ctrl-b` sends a literal `Ctrl-b` |
 | `s` | type a prompt into the selected session (asks first if it is busy) |
 | `,` | rename the selected session; a running one keeps running |
@@ -106,7 +124,20 @@ Options you pass explicitly win over the group's, and changing a group only affe
 
 ## Accounts
 
-Run sessions under different Claude accounts at the same time, for example a personal and a work subscription. An account is a Claude Code config directory of its own (`CLAUDE_CONFIG_DIR`), so it has its own login, usage limits and conversation history. Sessions without one use your normal login.
+A session can use a named login. Use `-a` when registering the account. The session can infer the agent from `-A` when the group has no agent default. Choose a matching agent and account in the dashboard with Tab and the arrow keys. Existing accounts continue to use Claude.
+
+```sh
+clamux account add dev -a codex
+clamux account login dev
+clamux new review -A dev
+clamux account add cloud -a agy
+clamux account login cloud
+clamux new build -A cloud
+```
+
+- **Codex** uses a separate `CODEX_HOME` and `codex login`. Review the clamux hooks in `/hooks` for each new home and restart. Forked sessions use the source account.
+- **Antigravity** uses [Application Default Credentials](https://antigravity.google/docs/install/?tab=cli) for named accounts. Install the Google Cloud CLI and use an ADC-enabled Google Cloud project. Login runs `gcloud auth application-default login` with a separate `CLOUDSDK_CONFIG`. You can also register an existing gcloud configuration directory containing `application_default_credentials.json` with `--dir`. These profiles select Google credentials, while Antigravity settings and history remain shared. Sessions without a named account use the normal CLI login.
+- **Claude Code** uses a separate `CLAUDE_CONFIG_DIR` with its own login, usage limits and history.
 
 ```sh
 clamux account add work            # creates ~/.clamux/accounts/work
@@ -115,18 +146,20 @@ clamux new api ~/code/api -A work  # or pick it with ↑↓ in the dashboard, or
 clamux account ls                  # every account and who it is logged in as
 ```
 
-A new account shares your default one's `settings.json`, `CLAUDE.md`, skills, agents, commands and plugins (as links, so changes show up in both) and starts with a copy of its user-scope MCP servers; pass `--no-share` for a clean one. To use a config directory you already have, pass it with `--dir`. A session started from inside another one (its agent calling `create_session` through MCP, or a script it runs) gets the caller's account unless an account or a group with one is given; pass `account: ""` for the default login. A session keeps its account when it is resumed, and `-s <session id>` looks the conversation up in that account. `clamux account rm` only unregisters an account: its directory, with its login and conversations, stays on disk. Accounts apply to Claude Code; agy has its own login.
+A new Claude account shares your default one's `settings.json`, `CLAUDE.md`, skills, agents, commands and plugins (as links, so changes show up in both) and starts with a copy of its user-scope MCP servers; pass `--no-share` for a clean one. To use a config directory you already have, pass it with `--dir`. A session started from inside another one (its agent calling `create_session` through MCP, or a script it runs) gets the caller's account unless an account or a group with one is given; pass `account: ""` for the default login. A session keeps its account when it is resumed, and `-s <session id>` looks the conversation up in that account. `clamux account rm` only unregisters an account: its directory, with its login and conversations, stays on disk. Only Claude supplies a login email to the account list.
 
 ## Usage, limits and economy
 
-clamux reads Claude Code's own transcripts (`~/.claude/projects` and each account's) and what Claude Code reports to the status line of clamux sessions. Nothing leaves your machine. Costs are at API prices, which shows where the usage goes even on a subscription; the limits are the plan's own percentages.
+The dashboard, `clamux stats`, SDK and MCP read local Claude transcripts, Codex rollouts and Antigravity transcripts. Filter by account with `-A` or by group with `-g`. Codex reports input, cached input and output tokens plus available 5-hour and weekly windows. Antigravity transcripts without usage metadata use a rough estimate of one token per four characters of conversation text. Estimated counts miss hidden context. JSON includes `estimatedTokens` and `unpricedTokens`. Dollar totals use standard API rates for supported models and exclude estimated counts and unpriced Codex or Antigravity models. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [Google pricing](https://ai.google.dev/gemini-api/docs/pricing).
+
+For live [Antigravity model quotas](https://antigravity.google/docs/cli/commands/usage/), press `u` in Metrics or run `clamux stats --agy-quota` (optionally `-A cloud`). The SDK option is `agyQuota: true`, and the MCP option is `agy_quota: true`. Only an explicit quota refresh invokes `agy usage`. With no account filter, it checks the default Antigravity login.
 
 **In the dashboard**, `Tab` opens:
 
 - **metrics**: the 5-hour and weekly limits of each account (used, and projected to the reset at the current pace, with the time it runs out if it does), today's cost, tokens and cache use, cost per day, tokens by hour, the running sessions with their context and cost, cost by project, model and tool, a 7-day heatmap and the last active days. `←` `→` change the period (today, 7, 14, 30 days), `a` the account, `g` the group, `e` exports a CSV.
 - **economy**: what the cost is made of (fixed context, tool results, conversation, cache writes, output), the tool results that weigh most, and the optimizations below with an estimate of what each saves on your own history. `space` turns them on and off, `p` edits context profiles, `m` measures what each MCP server and plugin adds.
 
-**Inside a session**, clamux sessions get a status line (from the per-session `--settings`, so your own sessions are untouched; your own `statusLine` command still runs, above it):
+**Inside Claude Code**, clamux sessions get a status line (from the per-session `--settings`, so your own sessions are untouched; your own `statusLine` command still runs, above it):
 
 ```
 clamux api · opus-5-5 · ctx ███████░░░ 65% · $7.41  │  5h 40% ↻2h00 · week 41%  │  today $31.20
@@ -137,16 +170,16 @@ clamux api · opus-5-5 · ctx ███████░░░ 65% · $7.41  │  
 
 ### Handoff
 
-Every request re-reads the whole conversation, so a long one costs more on every turn. A handoff asks the session to write a short document (goal, decisions, files, state, next steps), then types `/clear` and starts the new conversation from it, under the same session name. You see the document before anything is cleared. The old conversation is kept (`~/.clamux/handoff/<name>/`).
+A handoff starts a fresh conversation under the same session name. The current agent summarizes its goal, decisions, files, state and next steps. You can review that document before continuing. Claude uses `/clear` and a startup hook. For Codex and Antigravity, clamux starts a second host with the same directory, account and group, sends it the summary, and waits for its first reply before retiring the original. Reattach after the switch if you were attached to the old host. A failed startup leaves the original running. Handoff documents and conversation IDs stay under `~/.clamux/handoff/<name>/`.
 
 ```sh
 clamux handoff api                   # shows the estimate and the document, then asks
-clamux handoff api --model sonnet    # and continue on another model
+clamux handoff api --model sonnet    # choose a model supported by the session’s agent
 clamux group set web --handoff-at 120k --handoff auto   # automatic: after a turn ends above 120k tokens
 clamux group set web --handoff-idle  # also when a large session sits idle >5 min (its cache has expired)
 ```
 
-`h` in the dashboard, `/clamux:handoff` inside the session and the MCP tool `handoff_session` do the same. The default policy (`suggest`: only the status line hint) is set in the economy tab for sessions whose group sets none. An automatic handoff types into the session, so it only runs between turns.
+`h` in the dashboard, `/clamux:handoff` inside Claude Code and the MCP tool `handoff_session` do the same. The default policy (`suggest`: only the status line hint) is set in the economy tab for sessions whose group sets none. An automatic handoff types into the session, so it only runs between turns.
 
 ### Context profiles and effort
 
@@ -250,18 +283,18 @@ Tasks live in `~/.clamux/pipeline/tasks/`, and the runner's log in `~/.clamux/pi
 
 | Command | |
 |---|---|
-| `clamux new <name> [dir] [-g <group>] [-A <account>] [-a claude\|agy] [-s <session id>] [-d] [--notify\|--no-notify] [-- <agent args>]` | start a session (and attach, unless `-d`) |
+| `clamux new <name> [dir] [-g <group>] [-A <account>] [-a claude\|codex\|agy] [-s <session id>] [-d] [--notify\|--no-notify] [-- <agent args>]` | start a session (and attach, unless `-d`) |
 | `clamux ls` | every session with its group, agent, state and directory |
 | `clamux attach <name>` | connect your terminal to it; `Ctrl-b d` detaches (also with Caps Lock on, and in the keyboard modes Claude Code and Windows Terminal turn on), and the terminal is left as it was. `CLAMUX_DEBUG_KEYS=<file>` logs what the terminal sends, if a key is still missed |
 | `clamux send <name> <prompt...> [--force]` | type a prompt into it (refuses if it is busy, unless `--force`) |
 | `clamux peek <name>` | print its screen |
 | `clamux kill <name>` | stop it; it stays saved and can be resumed |
 | `clamux resume <name> [-d]` / `resume --all` | restart a saved session (or all of them), continuing its conversation |
-| `clamux clone <name> [new-name] [-g <group>\|--no-group] [-A <account>\|--no-account] [-d]` | start a session with `<name>`'s conversation so far, which then goes its own way (`claude --resume --fork-session`); it takes the source's folder, arguments, group and account. The source keeps running, untouched. agy sessions cannot be cloned |
+| `clamux clone <name> [new-name] [-g <group>\|--no-group] [-A <account>\|--no-account] [-d]` | start a session with `<name>`'s conversation so far, which then goes its own way (`claude --resume --fork-session` or `codex fork`); it takes the source's folder, arguments, group and account. The source keeps running, untouched. agy sessions cannot be cloned |
 | `clamux rename <name> <new-name>` | rename a session; a running one keeps running |
 | `clamux forget <name>` | delete a stopped session and its saved record |
 | `clamux group ls\|set\|rm\|move` | manage [groups](#groups) |
-| `clamux account ls\|add\|login\|rm` | manage Claude [accounts](#accounts) |
+| `clamux account ls\|add\|login\|rm` | manage agent [accounts](#accounts) |
 | `clamux stats [--days N] [-A <account>] [-g <group>] [--json]` | usage limits, cost and where it goes ([more](#usage-limits-and-economy)) |
 | `clamux card` | the status card `/clamux:status` shows |
 | `clamux handoff <name> [--model <m>] [--yes]` | continue a session in a fresh conversation from a handoff document ([more](#handoff)) |
@@ -271,7 +304,7 @@ Tasks live in `~/.clamux/pipeline/tasks/`, and the runner's log in `~/.clamux/pi
 | `clamux config [skip-permissions on\|off]` | [settings](#settings) for every session |
 | `clamux clean` | remove status files of sessions that are gone |
 | `clamux notify` | show a test desktop notification (and why it failed, if it did) |
-| `clamux setup [--remove]` | register the [MCP server](#mcp-server), its skill and the Claude Code plugin with Claude Code, and agy |
+| `clamux setup [--remove]` | register the [MCP server](#mcp-server), its skill and the Claude Code plugin with the installed CLIs |
 | `clamux mcp` | run the MCP server on stdio |
 
 ## SDK
@@ -299,9 +332,9 @@ for await (const change of cx.watch()) {                // every state change, u
 | Method | |
 |---|---|
 | `list()` / `get(name)` | session snapshots: `name`, `state`, `detail` (current tool), `ageS`, `cwd`, `group`, `account`, `live`, `sessionId`, `transcriptPath`, `resumable` |
-| `create(name, { dir, agent, sessionId, group, account, notify, claudeArgs })` | start a session (async); `sessionId` continues an existing conversation; `group` fills in what is left out from the group's defaults; `account` runs it under another Claude login |
+| `create(name, { dir, agent, sessionId, group, account, notify, claudeArgs })` | start a session (async); `sessionId` continues an existing conversation; `group` fills in what is left out from the group's defaults; `account` runs it under a matching named login |
 | `groups()` / `setGroup(name, { dir, notify, agent, args, account })` / `removeGroup(name)` / `moveToGroup(name, group \| null)` | manage groups (`null` clears a default) |
-| `accounts()` / `addAccount(name, { dir, share })` / `removeAccount(name)` | manage Claude accounts; each new one logs in once with `clamux account login` |
+| `accounts()` / `addAccount(name, { agent, dir, share })` / `removeAccount(name)` | manage agent accounts; each new one logs in once with `clamux account login` |
 | `send(name, prompt, { force })` | type a prompt; throws `BUSY` if the session is working/waiting |
 | `ask(name, prompt, opts)` | `send` then wait until Claude finishes that turn (working -> idle); returns `{ session, answer, screen, transcriptPath }`, where `answer` is Claude's final reply as plain text |
 | `lastAnswer(name)` | Claude's most recent reply in the session (read from its transcript), or `null` |
@@ -336,7 +369,7 @@ npm install -g @renatex314/clamux
 clamux setup
 ```
 
-`clamux setup` registers the server for all your projects (`claude mcp add --scope user`), installs the clamux plugin (`/clamux:status`, `/clamux:stats`, `/clamux:diagram`, `/clamux:handoff`, from a local marketplace under `~/.clamux/plugin`) and a skill at `~/.claude/skills/clamux/` that tells Claude when and how to use the tools: the create/ask/kill workflow, parallel and long tasks, what each state means, and to show you permission and folder-trust prompts rather than approving them blindly. Restart Claude Code (or run `/mcp`) afterwards. `clamux setup --remove` undoes both. It is safe to run again after upgrading; it replaces the earlier registration and skill. When `agy` is on your PATH it is configured too.
+`clamux setup` registers the server for all your projects (`claude mcp add --scope user`), installs the clamux plugin (`/clamux:status`, `/clamux:stats`, `/clamux:diagram`, `/clamux:handoff`, from a local marketplace under `~/.clamux/plugin`) and a skill at `~/.claude/skills/clamux/` that tells Claude when and how to use the tools: the create/ask/kill workflow, parallel and long tasks, what each state means, and to show you permission and folder-trust prompts rather than approving them blindly. Restart Claude Code (or run `/mcp`) afterwards. `clamux setup --remove` undoes both. It is safe to run again after upgrading; it replaces the earlier registration and skill. When `codex` or `agy` is on your PATH, setup configures those CLIs too.
 
 The registered command is `clamux mcp` when `clamux` is on your PATH, otherwise the absolute path of the install that ran `setup`. It only touches the user-scope MCP registration, the `clamux` plugin and marketplace, and `~/.claude/skills/clamux/`; your `settings.json` is not modified otherwise. The plugin can also be installed straight from GitHub: `claude plugin marketplace add renatex314/clamux && claude plugin install clamux@clamux` (its commands then run `clamux` from your PATH).
 
@@ -357,7 +390,7 @@ Other clients: `{ "mcpServers": { "clamux": { "command": "npx", "args": ["-y", "
 |---|---|
 | `list_sessions` | all sessions with state (`working`, `idle`, `waiting`, ...), group, and whether they are `resumable` |
 | `list_groups` | groups with their defaults and sessions |
-| `list_accounts` | Claude accounts sessions can run under, and who each is logged in as |
+| `list_accounts` | available named logins and their sessions |
 | `create_session` | start a session in a directory (`name`, `dir`, `agent`, `session_id`, `group`, `account`, `claude_args`, `notify`) |
 | `ask` | send a prompt, wait for Claude to finish, return its final reply as text |
 | `send_prompt` / `wait_for_session` / `get_answer` | the same in separate steps: send and return, wait until it stops working, read the latest reply |

@@ -74,8 +74,9 @@ export function metricsLines(m: MetricsInput): Line[] {
 
   // Limits, two boxes per row when there is room.
   const lim = r.limits;
+  if (r.agyQuota) out.push(...box("Antigravity · " + (r.account ?? "default"), r.agyQuota.split(/\r?\n/).map(line => [S(line)]), W));
   if (lim.length === 0) {
-    out.push([D("Limits: none recorded yet. They come from the status line of clamux sessions (Pro/Max plans), after their first answer.")]);
+    out.push([D("No usage windows recorded yet. Press u to check Antigravity quotas.")]);
   } else {
     const per = W >= 150 ? 2 : 1;
     for (let i = 0; i < lim.length; i += per) {
@@ -96,6 +97,8 @@ export function metricsLines(m: MetricsInput): Line[] {
     [S("now    "), ...counts.flatMap(([s, n]) => [S(`${n} ${s}`, STATE_COLOR[s]), S("  ")]), S("    14 days "), B(fmtUsd(span14)),
       D(` · ${fmtDur(span.reduce((a, d) => a + d.activeS, 0))} active · ${fmtUsd(span14 / activeDays)}/active day`)],
   ], W));
+
+  if (r.unpricedTokens) out.push([D(`${fmtTok(r.unpricedTokens)} unpriced Codex/agy tokens · ${fmtTok(r.estimatedTokens)} estimated`)]);
 
   // Cost per day and tokens by hour today.
   {
@@ -129,8 +132,8 @@ export function metricsLines(m: MetricsInput): Line[] {
       lines.push([
         S(on ? "▸ " : "  "), B(x.name.padEnd(16).slice(0, 16)), S((x.group ?? "-").padEnd(11).slice(0, 11)), S((x.account ?? "default").padEnd(10).slice(0, 10)),
         S(("● " + st).padEnd(22).slice(0, 22), x.unread ? "greenBright" : STATE_COLOR[x.state]), S((l?.model ?? "-").padEnd(12).slice(0, 12)),
-        ...(l ? [...ctxBar(l.ctxPct, warn), S(` ${fmtPct(l.ctxPct)}`.padEnd(7), warn ? "yellow" : undefined)] : [D("-".padEnd(17))]),
-        S((l ? fmtUsd(l.cost) : "-").padStart(8)), D("  " + fmtDur(x.ageS)),
+        ...(l && !l.ctxSize ? [D(`${l.estimated ? "~" : ""}${fmtTok(l.ctx)} tokens`.padEnd(17))] : l ? [...ctxBar(l.ctxPct, warn), S(` ${fmtPct(l.ctxPct)}`.padEnd(7), warn ? "yellow" : undefined)] : [D("-".padEnd(17))]),
+        S((l && (!l.agent || l.cost) ? fmtUsd(l.cost) : "-").padStart(8)), D("  " + fmtDur(x.ageS)),
       ]);
     });
     if (live.length === 0) lines.push([D("  no sessions running")]);
@@ -144,11 +147,11 @@ export function metricsLines(m: MetricsInput): Line[] {
     const bw = (w: number) => Math.max(6, Math.min(20, w - 34));
     const pw = ws[0]!;
     const projMax = Math.max(...r.byProject.map((p) => p.cost), 0);
-    const proj = r.byProject.slice(0, 8).map((p) => [S(p.name.padEnd(20).slice(0, 20)), ...hbar(p.cost, projMax, bw(pw)), S(" " + fmtUsd(p.cost).padStart(7))]);
+    const proj = r.byProject.slice(0, 8).map((p) => [S(p.name.padEnd(20).slice(0, 20)), ...hbar(p.cost, projMax, bw(pw)), S(" " + (p.cost ? fmtUsd(p.cost) : fmtTok(p.tokens) + "t").padStart(7))]);
     const modMax = Math.max(...r.byModel.map((x) => x.cost), 0);
     const mods: Line[] = [];
     for (const x of r.byModel.slice(0, 4)) {
-      mods.push([S(x.model.padEnd(12).slice(0, 12)), ...hbar(x.cost, modMax, bw(ws[1] ?? pw)), S(" " + fmtUsd(x.cost).padStart(7))]);
+      mods.push([S(x.model.padEnd(12).slice(0, 12)), ...hbar(x.cost, modMax, bw(ws[1] ?? pw)), S(" " + (x.cost ? fmtUsd(x.cost) : "-").padStart(7))]);
       mods.push([D(`            ${fmtTok(x.tokens)} tokens · cache ${fmtPct(x.cachePct)}`)]);
     }
     if (r.subCost > 0) mods.push([D("subagents   "), B(fmtUsd(r.subCost)), D(` · ${fmtPct(t.cost ? (r.subCost / t.cost) * 100 : 0)} of the cost`)]);

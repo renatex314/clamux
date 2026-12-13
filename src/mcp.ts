@@ -47,7 +47,7 @@ export async function runMcp(): Promise<void> {
   const version = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
   const server = new McpServer({ name: "clamux", version }, {
     instructions:
-      "Drives interactive Claude Code and Antigravity CLI (agy / Gemini) sessions that keep running in the background. Typical flow: create_session (pass agent: 'claude' or 'agy'/'gemini'), " +
+      "Drives interactive Claude Code, Codex and Antigravity CLI (agy / Gemini) sessions that keep running in the background. Typical flow: create_session (pass agent: 'claude', 'codex' or 'agy'/'gemini'), " +
       "then ask (send a prompt and get the agent's reply), repeat, and kill_session when done. A session that was " +
       "killed or lost (e.g. after a reboot) can be brought back with resume_session. If a session is 'waiting', " +
       "it needs a keypress: read_screen, then press_keys.",
@@ -55,7 +55,7 @@ export async function runMcp(): Promise<void> {
 
   server.registerTool("list_sessions", {
     title: "List sessions",
-    description: "List all known Claude Code and Antigravity CLI (agy) sessions with their agent ('claude' or 'agy') and state: working, idle, waiting (needs input), starting, ended or dead. 'unread' marks an idle session whose latest reply nobody has read yet; 'waiting_on' lists the sessions it is waiting on (ask / wait_for_session). 'resumable' sessions are not running but can be restarted with resume_session.",
+    description: "List all known Claude Code, Codex and Antigravity CLI (agy) sessions with their agent ('claude', 'codex' or 'agy') and state: working, idle, waiting (needs input), starting, ended or dead. 'unread' marks an idle session whose latest reply nobody has read yet; 'waiting_on' lists the sessions it is waiting on (ask / wait_for_session). 'resumable' sessions are not running but can be restarted with resume_session.",
     annotations: { readOnlyHint: true },
   }, () => run(() => json(cx.list().map(brief))));
 
@@ -67,22 +67,22 @@ export async function runMcp(): Promise<void> {
 
   server.registerTool("list_accounts", {
     title: "List accounts",
-    description: "List the Claude Code accounts sessions can run under (besides the default login): name, who it is logged in as, and its sessions. Pass one as account to create_session, e.g. to spread work across subscriptions.",
+    description: "List the agent accounts sessions can run under (besides the default login): name, who it is logged in as, and its sessions. Pass one as account to create_session, e.g. to spread work across subscriptions.",
     annotations: { readOnlyHint: true },
   }, () => run(() => json(cx.accounts())));
 
   server.registerTool("create_session", {
     title: "Create session",
-    description: "Start a new Claude Code or Antigravity CLI (agy) session in a directory. It runs in the background until killed. Returns once the agent has started; if it is stuck on a startup/trust prompt, the result says so and includes the screen.",
+    description: "Start a new Claude Code, Codex or Antigravity CLI (agy) session in a directory. It runs in the background until killed. Returns once the agent has started; if it is stuck on a startup/trust prompt, the result says so and includes the screen.",
     inputSchema: {
       name: z.string().describe("Letters, digits, - and _ only (max 32 characters)"),
       dir: z.string().optional().describe("Working directory (default: the directory clamux was started in)"),
-      agent: z.enum(["claude", "agy", "gemini"]).optional().describe("Agent CLI to run: 'claude' (default) or 'agy' ('gemini' is an alias for 'agy')"),
-      session_id: z.string().optional().describe("Continue an existing conversation: a Claude Code session UUID, or an agy conversation id. The directory defaults to the one that conversation ran in"),
+      agent: z.enum(["claude", "codex", "agy", "gemini"]).optional().describe("Agent CLI to run: 'claude' (default), 'codex' or 'agy' ('gemini' is an alias for 'agy')"),
+      session_id: z.string().optional().describe("Continue an existing conversation: a Claude Code or Codex session UUID, or an agy conversation id. The directory defaults to the one that conversation ran in"),
       claude_args: z.array(z.string()).optional().describe('Extra arguments for the agent CLI, e.g. ["--model", "opus"]'),
       notify: z.boolean().optional().describe("Desktop notification when the session finishes or needs input (default: the group's, else false)"),
       group: z.string().optional().describe("Put the session in this group (see list_groups); the group's defaults fill in dir, agent, claude_args, notify and account when they are left out"),
-      account: z.string().optional().describe("Run Claude Code under this account (see list_accounts). Default: the group's, else the account the calling session runs under, else the default login. Pass \"\" for the default login"),
+      account: z.string().optional().describe("Run the matching agent under this account (see list_accounts). Default: the group's, else the account the calling session runs under, else the default login. Pass \"\" for the default login"),
     },
   }, ({ name: n, dir, agent, session_id, claude_args, notify, group, account }) => run(async () => {
     const created = await cx.create(n, { dir, agent, sessionId: session_id, claudeArgs: claude_args, notify, group, account });
@@ -92,7 +92,7 @@ export async function runMcp(): Promise<void> {
 
   server.registerTool("ask", {
     title: "Ask a session",
-    description: "Send a prompt to a session and wait for the agent (Claude or agy) to finish answering; returns its final reply as text. If it stops for a permission prompt or runs past the timeout, returns the session state and screen instead (use press_keys / wait_for_session). Fails with BUSY if the session is already working.",
+    description: "Send a prompt to a session and wait for the agent (Claude, Codex or agy) to finish answering; returns its final reply as text. If it stops for a permission prompt or runs past the timeout, returns the session state and screen instead (use press_keys / wait_for_session). Fails with BUSY if the session is already working.",
     inputSchema: {
       name,
       prompt: z.string().min(1),
@@ -165,7 +165,7 @@ export async function runMcp(): Promise<void> {
 
   server.registerTool("resume_session", {
     title: "Resume a session",
-    description: "Restart a saved session that is not running (killed, or lost to a reboot or crash) and continue its Claude or agy conversation where it left off. If it never had a conversation it starts fresh.",
+    description: "Restart a saved session that is not running (killed, or lost to a reboot or crash) and continue its Claude, Codex or agy conversation where it left off. If it never had a conversation it starts fresh.",
     inputSchema: { name },
   }, ({ name: n }) => run(async () => {
     const r = await cx.resume(n);
@@ -219,14 +219,15 @@ export async function runMcp(): Promise<void> {
 
   server.registerTool("usage_summary", {
     title: "Usage summary",
-    description: "How much of the Claude usage limits is used (5-hour and weekly windows, with a projection to the reset), cost per day, project, model and tool, and where the limit goes (fixed context, tool results, cache rewrites). Costs are API list prices. Use it when the user asks about usage, limits or what is spending them.",
+    description: "Token usage across agents and reported usage limits (5-hour and weekly windows, with a projection to the reset), cost per day, project, model and tool, and where the limit goes (fixed context, tool results, cache rewrites). Dollar estimates cover supported models with reported token counts. Use it when the user asks about usage, limits or what is spending them.",
     inputSchema: {
+      agy_quota: z.boolean().optional().describe("Ask Antigravity CLI for current model quotas"),
       days: z.number().int().min(1).max(120).optional().describe("Days back from today (1 = today, the default)."),
-      account: z.string().optional().describe("Only this Claude account ('default' for the default login)."),
+      account: z.string().optional().describe("Only this account ('default' for the default login)."),
     },
     annotations: { readOnlyHint: true },
-  }, ({ days, account }) => run(async () => {
-    const r = await cx.usage({ days, account });
+  }, ({ days, account, agy_quota }) => run(async () => {
+    const r = await cx.usage({ days, account, agyQuota: agy_quota });
     const { renderStats } = await import("./usage/text.js");
     return text(renderStats(r, false));
   }));

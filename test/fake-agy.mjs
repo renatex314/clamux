@@ -5,13 +5,20 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-const transcript = path.join(process.env.HOME ?? ".", "fake-agy.jsonl");
-if (process.env.FAKE_NO_TRANSCRIPT !== "1") fs.writeFileSync(transcript, "");
+const args = process.argv.slice(2);
+if (args[0] === "usage") {
+  console.log("Quota for " + path.basename(process.env.CLOUDSDK_CONFIG ?? "default") + " 65%");
+  process.exit(0);
+}
+const id = args.includes("--conversation") ? args[args.indexOf("--conversation") + 1] :
+  process.env.AGY_ADC_AUTH ? "agy-" + process.pid : "agy-conv-1";
+const transcript = path.join(process.env.HOME ?? ".", id + ".jsonl");
+if (process.env.FAKE_NO_TRANSCRIPT !== "1" && !fs.existsSync(transcript)) fs.writeFileSync(transcript, "");
 
 const hook = (event, extra = {}) =>
   spawnSync(process.execPath, [process.env.CLAMUX_CLI, "hook", event], {
     input: JSON.stringify({
-      conversationId: "agy-conv-1",
+      conversationId: id,
       workspacePaths: [process.cwd()],
       transcriptPath: transcript,
       ...extra,
@@ -28,9 +35,17 @@ const log = (type, content) =>
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 console.log(`agy-ready args=${process.argv.slice(2).join(" ")}`);
+console.log("adc=" + process.env.CLOUDSDK_CONFIG);
 console.log("? for shortcuts");
 let started = false;
-for await (const line of readline.createInterface({ input: process.stdin })) {
+let handoff = "";
+for await (let line of readline.createInterface({ input: process.stdin })) {
+  if (line.startsWith("[clamux handoff] This conversation continues") || handoff) {
+    handoff += line;
+    if (!line.includes("wait for the user.")) continue;
+    line = "continued";
+    handoff = "";
+  }
   if (!started) {
     started = true;
     hook("SessionStart");

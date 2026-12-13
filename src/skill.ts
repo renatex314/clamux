@@ -1,16 +1,16 @@
 /** The usage skill installed by `clamux setup`: tells Claude Code / Antigravity CLI when and how to use the clamux MCP tools. */
 export const SKILL_MD = `---
 name: clamux
-description: Run and control other Claude Code or Antigravity CLI (agy) sessions in the background through the clamux MCP tools (create_session, ask, send_prompt, wait_for_session, read_screen, press_keys, resume_session). Use it when the user wants work delegated to separate Claude Code or agy/Gemini sessions, tasks run in parallel, a long task run while they keep working, a session checked on or continued later, or names clamux.
+description: Run and control other Claude Code, Codex or Antigravity CLI (agy) sessions in the background through the clamux MCP tools (create_session, ask, send_prompt, wait_for_session, read_screen, press_keys, resume_session). Use it when the user wants work delegated to separate Claude Code, Codex or agy/Gemini sessions, tasks run in parallel, a long task run while they keep working, a session checked on or continued later, or names clamux.
 ---
 
-# Driving Claude Code & Antigravity CLI (agy) sessions with clamux
+# Driving Claude Code, Codex & Antigravity CLI (agy) sessions with clamux
 
-clamux keeps interactive Claude Code (\`agent: "claude"\`) and Antigravity CLI (\`agent: "agy"\` or \`"gemini"\`) sessions running in the background and exposes them as MCP tools (\`mcp__clamux__*\`). Each session is a full, separate agent CLI instance in a directory you choose. The user can open the same sessions in the \`clamux\` terminal dashboard at any time.
+clamux keeps interactive Claude Code (\`agent: "claude"\`), Codex (\`agent: "codex"\`) and Antigravity CLI (\`agent: "agy"\` or \`"gemini"\`) sessions running in the background and exposes them as MCP tools (\`mcp__clamux__*\`). Each session is a full, separate agent CLI instance in a directory you choose. The user can open the same sessions in the \`clamux\` terminal dashboard at any time.
 
 ## When to use it
 
-- The user asks to hand work to another Claude or Gemini/agy session, run several tasks in parallel, or keep something running while they do other things.
+- The user asks to hand work to another Claude, Codex or Gemini/agy session, run several tasks in parallel, or keep something running while they do other things.
 - The user wants a session checked on, continued, or brought back after a restart.
 
 Do not use it for work you can simply do yourself in this conversation. Each session is a real CLI instance and spends the user's subscription usage, so start one only when separate, long-running or parallel work is the point.
@@ -18,7 +18,7 @@ Do not use it for work you can simply do yourself in this conversation. Each ses
 ## Workflow
 
 1. \`list_sessions\` first: a session with the right name or directory may already exist (\`live\`), or be \`resumable\`.
-2. \`create_session\` with a short \`name\` (letters, digits, \`-\`, \`_\`), the \`dir\` it should work in, and optional \`agent\` (\`"claude"\` by default, or \`"agy"\` / \`"gemini"\`). To pick up an existing conversation instead, pass its id as \`session_id\` (a Claude Code session UUID or an agy conversation id) and leave \`dir\` out: it runs in the directory that conversation belongs to. If the user names a group (\`list_groups\`), pass it as \`group\`: the group's folder, agent and notification defaults apply to whatever you leave out. If the user names a Claude account (\`list_accounts\`, e.g. \"use my work account\"), pass it as \`account\`; otherwise new sessions run under the same account as you (pass \`account: ""\` for the default login).
+2. \`create_session\` with a short \`name\` (letters, digits, \`-\`, \`_\`), the \`dir\` it should work in, and optional \`agent\` (\`"claude"\` by default, \`"codex"\` or \`"agy"\` / \`"gemini"\`). To pick up an existing conversation instead, pass its id as \`session_id\` (a Claude Code or Codex session UUID or an agy conversation id) and leave \`dir\` out: it runs in the directory that conversation belongs to. If the user names a group (\`list_groups\`), pass it as \`group\`: the group's folder, agent and notification defaults apply to whatever you leave out. If the user names an agent account (\`list_accounts\`, e.g. \"use my work account\"), pass it as \`account\`; otherwise new sessions run under the same account as you (pass \`account: ""\` for the default login).
 3. \`ask\` to send a prompt and get the agent's final reply as text. Reply text only: tool calls and interface are left out.
 4. Repeat \`ask\` for follow-ups; the session keeps its conversation.
 5. \`kill_session\` when finished. It stays saved, so \`resume_session\` can continue the same conversation later. \`forget_session\` deletes it for good; only do that when the user wants it gone.
@@ -37,6 +37,8 @@ Do not use it for work you can simply do yourself in this conversation. Each ses
 
 ## Prompts that need the user
 
+If a Codex session stays in \`starting\`, ask the user to review the clamux commands in Codex \`/hooks\` and restart the session.
+
 For permission and folder-trust prompts, show the user what the session is asking (from \`read_screen\`) and let them decide, unless they already told you to approve such things. Answer with \`press_keys\`, for example \`["Down", "Enter"]\` or \`["y"]\`. Named keys: Enter, Escape, Tab, Space, BSpace, Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete, C-x for Ctrl-x; any other string is typed literally.
 
 ## Good habits
@@ -45,7 +47,7 @@ For permission and folder-trust prompts, show the user what the session is askin
 - Report to the user which sessions you started, in which directories, and the name to find them by.
 - Kill sessions you started once they are done, unless the user wants to keep working in them.
 
-## Saving the usage limit
+## Usage and handoff
 
 - Read answers with \`ask\`, \`wait_for_session\` and \`get_answer\`, not by polling \`read_screen\`: every screen you read stays in your context and is re-read by each of your later requests. Use \`read_screen\` only for a session that is \`waiting\`.
 - \`usage_summary\` reports the usage limits (with their projection to the reset), cost and where it goes. Check it before starting many sessions at once.

@@ -43,9 +43,31 @@ function ensureSpawnHelper(): void {
   }
 }
 
-/** On Windows the executable may be claude.exe or an npm-style claude.cmd shim, which a pty cannot run directly. */
-function resolveCommand(cmd: string, args: string[]): { file: string; args: string[] } {
-  if (process.platform !== "win32") return { file: cmd, args };
+/**
+ * Whether `cmd` would be found the way execvp finds it: a name with a slash as it is, otherwise in each PATH entry
+ * (an empty entry is the current directory), as an executable regular file.
+ */
+function foundOnPath(cmd: string, cwd: string): boolean {
+  const usable = (f: string) => {
+    try {
+      fs.accessSync(f, fs.constants.X_OK);
+      return fs.statSync(f).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (cmd.includes("/")) return usable(path.resolve(cwd, cmd));
+  return (process.env.PATH ?? "").split(":").some((dir) => usable(path.resolve(cwd, dir || ".", cmd)));
+}
+
+/**
+ * The agent command as the pty will run it, or null if it cannot be found. Checked before the session is announced:
+ * node-pty reports a missing executable only later, as an exit, so without this the host could register the session
+ * (and `create` succeed) a moment before it dies.
+ * On Windows the executable may be claude.exe or an npm-style claude.cmd shim, which a pty cannot run directly.
+ */
+function resolveCommand(cmd: string, args: string[], cwd: string): { file: string; args: string[] } | null {
+  if (process.platform !== "win32") return foundOnPath(cmd, cwd) ? { file: cmd, args } : null;
   const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";");
   const dirs = (process.env.PATH ?? process.env.Path ?? "").split(";").filter(Boolean);
   for (const dir of dirs) {
@@ -58,7 +80,7 @@ function resolveCommand(cmd: string, args: string[]): { file: string; args: stri
       return { file: candidate, args };
     }
   }
-  return { file: cmd, args };
+  return null;
 }
 
 const SCREEN_WRITE_MS = 120;
@@ -85,7 +107,7 @@ function modeSequences(m: { bracketedPasteMode: boolean; applicationCursorKeysMo
   return out;
 }
 
-/** Runs one session: owns the Claude Code pty and a virtual screen, and serves clients on a socket. */
+/** Runs one session: owns the agent pty and a virtual screen, and serves clients on a socket. */
 export async function runHost(name: string, cfg: HostConfig, settingsPath: string): Promise<void> {
   // Fixed for the life of the host; the session's current name is kept under it (see identity.ts), so the agent's
   // hooks and tools still find the session after a rename.
@@ -105,12 +127,16 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
   term.loadAddon(serializer);
 
   const isAgy = cfg.agent === "agy";
-  const agyArgs = cfg.claudeArgs.includes("--dangerously-skip-permissions")
-    ? cfg.claudeArgs
-    : ["--dangerously-skip-permissions", ...cfg.claudeArgs];
-  const { file, args } = isAgy
-    ? resolveCommand("agy", agyArgs)
-    : resolveCommand("claude", ["--settings", cfg.settings ?? settingsPath, ...cfg.claudeArgs]);
+  const agentCmd = cfg.agent ?? "claude";
+  let agentArgs = cfg.claudeArgs;
+  if (agentCmd === "claude") agentArgs = ["--settings", cfg.settings ?? settingsPath, ...agentArgs];
+  if (isAgy && !agentArgs.includes("--dangerously-skip-permissions")) agentArgs = ["--dangerously-skip-permissions", ...agentArgs];
+  const resolved = resolveCommand(agentCmd, agentArgs, cfg.cwd);
+  if (!resolved) {
+    const label = { claude: "Claude Code", codex: "Codex CLI", agy: "Antigravity CLI" };
+    throw new Error(`'${agentCmd}' was not found on PATH (is ${label[agentCmd]} installed?)`);
+  }
+  const { file, args } = resolved;
   const ptyOpts = {
     name: "xterm-256color",
     cols: cfg.cols,
@@ -348,7 +374,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
 
   // Automatic handoff (a group setting): when a turn ends with a large context, or the session has sat idle past the
   // prompt cache lifetime. `clamux handoff --auto` checks the policy and the context again before doing anything.
-  if (!isAgy) {
+  {
     let last = readStatus(name)?.state;
     let triedFor = 0;
     setInterval(() => {
@@ -390,7 +416,7 @@ function wantsAutoHandoff(name: string, endedTurn: boolean, st: Status): boolean
   const ctx = live.ctx;
   const at = h.at;
   const due = endedTurn ? h.mode === "auto" && ctx >= at : h.idle === true && ctx >= at / 2;
-  return due && grewSinceStart(ctx, at, st.transcript_path ?? live.transcriptPath);
+  return due && grewSinceStart(ctx, at, st.transcript_path ?? live.transcriptPath, live.initialCtx);
 }
 
 /** Entry point of `clamux host <name>`: any failure is written where `createSession` will find it. */

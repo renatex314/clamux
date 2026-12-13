@@ -9,7 +9,7 @@ import { childEnv } from "./env.js";
 import { selfName } from "./identity.js";
 import type { HostConfig } from "./host.js";
 import {
-  defaultClaudeDir, newAccountDir, readAccounts, shareDefaults, writeAccounts, type Account,
+  accountEnv, defaultClaudeDir, newAccountDir, readAccounts, shareDefaults, writeAccounts, type Account,
 } from "./accounts.js";
 import { readConfig } from "./config.js";
 import {
@@ -21,6 +21,7 @@ import { HOME_DIR, RUN_DIR, SAVED_DIR, SETTINGS, STATUS_DIR, configFile, errorFi
 import { liveSessions, pidAlive, readRegistry, removeRunFiles } from "./registry.js";
 import { parseAgent, readSaved, removeSaved, savedNames, updateSaved, writeSaved, type Agent } from "./saved.js";
 import { readStatus, removeStatus, statusNames, writeStatus } from "./status.js";
+import { codexHome, findCodexSession, updateCodexHooks } from "./codex.js";
 import { findClaudeSession, isUuid } from "./transcript.js";
 
 export { liveSessions } from "./registry.js";
@@ -57,7 +58,7 @@ function cliCommand(args: string): string {
   return `${base} ${args}`;
 }
 
-function hookCommand(event?: string): string {
+export function hookCommand(event?: string): string {
   return cliCommand(event ? `hook ${event}` : "hook");
 }
 
@@ -154,9 +155,9 @@ export function removeAgyHooks(): boolean {
 /**
  * Starts a detached host process for the session and waits until it is serving.
  * `dir` undefined means the current directory, or, with `sessionId`, the directory that conversation ran in.
- * `sessionId` continues an existing conversation (`claude --resume <uuid>` / `agy --conversation <id>`).
+ * `sessionId` continues an existing conversation (`claude --resume <uuid>` / `codex resume <uuid>` / `agy --conversation <id>`).
  * In a `group`, the group's defaults fill in whatever `dir`, `notify`, `agent`, `claudeArgs` and `account` leave out.
- * `account` runs Claude Code under another account (see `addAccount`); `""` means the default one.
+ * `account` runs the agent under another account (see `addAccount`); `""` means the default one.
  */
 export async function createSession(
   name: string,
@@ -172,16 +173,16 @@ export async function createSession(
   const groups = readGroups();
   if (group && !groups[group]) return fail("NOT_FOUND", `no group '${group}'`);
   const g: Group = (group && groups[group]) || {};
+  const accounts = readAccounts();
   let agent: Agent;
   try {
-    agent = parseAgent(opts.agent ?? g.agent);
+    agent = parseAgent(opts.agent ?? g.agent ?? accounts[opts.account ?? g.account ?? ""]?.agent);
   } catch (e) {
     return fail("INVALID", e instanceof Error ? e.message : String(e));
   }
-  const accounts = readAccounts();
-  const account = (opts.account ?? g.account ?? (agent === "claude" ? callerAccount(accounts) : undefined)) || null;
+  const account = (opts.account ?? g.account ?? callerAccount(accounts, agent)) || null;
   if (account && !accounts[account]) return fail("NOT_FOUND", `no account '${account}' (clamux account ls)`);
-  if (account && agent !== "claude") return fail("INVALID", "accounts are for Claude Code sessions; agy has its own login");
+  if (account && (accounts[account]?.agent ?? "claude") !== agent) return fail("INVALID", `account '${account}' is for a different agent`);
 
   const sessionId = opts.sessionId?.trim() || null;
   let transcriptPath: string | null = null;
@@ -192,6 +193,12 @@ export async function createSession(
       const configDir = account ? (accounts[account] as Account).dir : defaultClaudeDir();
       const found = findClaudeSession(sessionId, configDir);
       if (!found) return fail("NOT_FOUND", `no Claude conversation '${sessionId}' under ${path.join(configDir, "projects")}`);
+      transcriptPath = found.transcriptPath;
+      sessionCwd = found.cwd;
+    } else if (agent === "codex") {
+      if (!isUuid(sessionId)) return fail("INVALID", "expected a Codex session UUID");
+      const found = findCodexSession(sessionId, account ? accounts[account]?.dir : undefined);
+      if (!found) return fail("NOT_FOUND", `no local Codex conversation '${sessionId}'`);
       transcriptPath = found.transcriptPath;
       sessionCwd = found.cwd;
     } else if (!/^[\w-]+$/.test(sessionId)) {
@@ -210,13 +217,19 @@ export async function createSession(
   const claudeArgs = opts.claudeArgs ?? g.args ?? [];
   const notify = opts.notify ?? g.notify ?? false;
   const startArgs = sessionId
-    ? [...withoutConversationArgs(claudeArgs), agent === "agy" ? "--conversation" : "--resume", sessionId]
+    ? resumeArgs(agent, claudeArgs, sessionId)
     : claudeArgs;
   // Saved before the host starts, so the first hook (which records the conversation id) finds it.
   writeSaved(name, { cwd, agent, claudeArgs, notify, sessionId, transcriptPath, group, account, savedAt: Date.now() / 1000 });
   const r = await startHost(name, cwd, agent, startArgs, notify, account);
   if (!r.ok) removeSaved(name);
   return r;
+}
+
+function resumeArgs(agent: Agent, args: string[], id: string): string[] {
+  // Codex uses a subcommand and -c means config, not continue.
+  if (agent === "codex") return ["resume", id, ...args];
+  return [...withoutConversationArgs(args), agent === "agy" ? "--conversation" : "--resume", id];
 }
 
 /** Arguments that pick a conversation; a resume supplies its own. */
@@ -261,7 +274,7 @@ export async function cloneSession(
   const sv = readSaved(name);
   if (!sv) return fail("NOT_FOUND", `no session '${name}'`) as Fail;
   const agent: Agent = sv.agent ?? "claude";
-  if (agent !== "claude") {
+  if (agent === "agy") {
     return fail("INVALID", `'${name}' is an agy session; agy has no way to fork a conversation, so it cannot be cloned`) as Fail;
   }
   const newName = to?.trim() || cloneName(name);
@@ -276,6 +289,8 @@ export async function cloneSession(
   if (account && !accounts[account]) return fail("NOT_FOUND", `no account '${account}' (clamux account ls)`) as Fail;
   if (!fs.existsSync(sv.cwd) || !fs.statSync(sv.cwd).isDirectory()) return fail("INVALID", `directory is gone: ${sv.cwd}`) as Fail;
 
+  if (account && (accounts[account]?.agent ?? "claude") !== agent) return fail("INVALID", "account belongs to another agent") as Fail;
+  if (agent === "codex" && account !== (sv.account ?? null)) return fail("INVALID", "Codex forks require the same account") as Fail;
   const sourceId = sv.sessionId;
   const transcript = sv.transcriptPath && fs.existsSync(sv.transcriptPath) ? sv.transcriptPath : null;
   const forked = Boolean(sourceId && transcript);
@@ -292,9 +307,12 @@ export async function cloneSession(
       return fail("INVALID", `could not copy the conversation to account ${account ?? "default"}: ${e instanceof Error ? e.message : String(e)}`) as Fail;
     }
   }
-  const args = forked
-    ? [...withoutConversationArgs(sv.claudeArgs).filter((a) => a !== "--fork-session"), "--resume", sourceId as string, "--fork-session"]
-    : sv.claudeArgs;
+  let args = sv.claudeArgs;
+  if (forked && sourceId) {
+    args = agent === "codex"
+      ? ["fork", sourceId, ...args]
+      : [...withoutConversationArgs(args).filter((a) => a !== "--fork-session"), "--resume", sourceId, "--fork-session"];
+  }
   // No conversation id yet: the fork gets a new one, which the clone's first hook records.
   writeSaved(newName, {
     cwd: sv.cwd, agent, claudeArgs: sv.claudeArgs, notify: sv.notify, sessionId: null, transcriptPath: null, group, account,
@@ -324,8 +342,7 @@ export async function resumeSession(name: string): Promise<ResumeResult> {
   const agent: Agent = sv.agent ?? "claude";
   // Transcripts exist once a prompt was sent; resuming an empty session errors out.
   const resumable = sv.sessionId !== null && sv.transcriptPath !== null && fs.existsSync(sv.transcriptPath);
-  const resumeFlag = agent === "agy" ? "--conversation" : "--resume";
-  const args = resumable ? [...withoutConversationArgs(sv.claudeArgs), resumeFlag, sv.sessionId as string] : sv.claudeArgs;
+  const args = resumable ? resumeArgs(agent, sv.claudeArgs, sv.sessionId as string) : sv.claudeArgs;
   const r = await startHost(name, sv.cwd, agent, args, sv.notify, sv.account ?? null);
   return r.ok ? { ok: true, resumed: resumable } : (r as Extract<Result, { ok: false }>);
 }
@@ -396,6 +413,11 @@ export function setGroup(
     else if (!readAccounts()[fields.account]) return fail("NOT_FOUND", `no account '${fields.account}' (clamux account ls)`);
     else g.account = fields.account;
   }
+  if (g.account) {
+    const agent = readAccounts()[g.account]?.agent ?? "claude";
+    if (g.agent && g.agent !== agent) return fail("INVALID", "group account belongs to another agent");
+    if (agent !== "claude") g.agent = agent;
+  }
   if (fields.effort !== undefined) {
     if (!fields.effort) delete g.effort;
     else if (!EFFORTS.includes(fields.effort as Effort)) return fail("INVALID", `effort must be one of ${EFFORTS.join(", ")}`);
@@ -429,10 +451,10 @@ export function setGroup(
  * runs): CLAMUX_NAME is set by every session host and inherited by everything the agent starts. A session
  * created from there runs under the same account unless told otherwise. Undefined outside a session.
  */
-function callerAccount(accounts: Record<string, Account>): string | undefined {
+function callerAccount(accounts: Record<string, Account>, agent: Agent): string | undefined {
   const caller = selfName();
   const acct = caller ? readSaved(caller)?.account : undefined;
-  return acct && accounts[acct] ? acct : undefined;
+  return acct && accounts[acct] && (accounts[acct]?.agent ?? "claude") === agent ? acct : undefined;
 }
 
 /** Deletes a group. Its sessions are not touched, except that they no longer belong to a group. */
@@ -470,19 +492,25 @@ export function accountMembers(): Map<string, string[]> {
  * default account's settings, CLAUDE.md, skills, agents, commands and plugins, and a copy of its MCP servers.
  * Logging in happens the first time Claude Code runs in it (`clamux account login`).
  */
-export function addAccount(name: string, opts: { dir?: string; share?: boolean } = {}): { ok: true; dir: string; shared: string[] } | Extract<Result, { ok: false }> {
+export function addAccount(name: string, opts: { dir?: string; share?: boolean; agent?: Agent | "gemini" } = {}): { ok: true; dir: string; shared: string[] } | Extract<Result, { ok: false }> {
   const no = (code: ErrorCode, msg: string) => fail(code, msg) as Extract<Result, { ok: false }>;
   if (!validName(name)) return no("INVALID", "account name may only contain letters, digits, - and _ (max 32 characters)");
   const accounts = readAccounts();
   if (accounts[name]) return no("EXISTS", `account '${name}' already exists`);
+  let agent: Agent;
+  try { agent = parseAgent(opts.agent); } catch { return no("INVALID", "unknown account agent"); }
+  if (name === "default") return no("INVALID", "default is reserved for the normal login");
   const dir = opts.dir ? expandDir(opts.dir) : newAccountDir(name);
+  if (path.resolve(dir) === path.resolve(codexHome()) || Object.values(accounts).some(a => path.resolve(a.dir) === dir)) {
+    return no("INVALID", "account directory is already in use");
+  }
   if (path.resolve(dir) === path.resolve(defaultClaudeDir())) return no("INVALID", `${dir} is the default account; sessions use it without one`);
   const existed = fs.existsSync(dir);
   if (existed && !fs.statSync(dir).isDirectory()) return no("INVALID", `not a directory: ${dir}`);
   fs.mkdirSync(dir, { recursive: true });
   // An existing directory is an account already set up: leave its contents alone.
-  const shared = opts.share === false || existed ? [] : shareDefaults(dir);
-  writeAccounts({ ...accounts, [name]: { dir } });
+  const shared = agent !== "claude" || opts.share === false || existed ? [] : shareDefaults(dir);
+  writeAccounts({ ...accounts, [name]: { dir, agent } });
   return { ok: true, dir, shared };
 }
 
@@ -512,12 +540,15 @@ export function cleanStale(): string[] {
 async function startHost(
   name: string, cwd: string, agent: Agent, claudeArgs: string[], notify: boolean, account: string | null,
 ): Promise<Result> {
-  const accountDir = account ? readAccounts()[account]?.dir : undefined;
+  const profile = account ? readAccounts()[account] : undefined;
+  if (profile && (profile.agent ?? "claude") !== agent) return fail("INVALID", "account belongs to another agent");
+  const accountDir = profile?.dir;
   if (account && !accountDir) return fail("NOT_FOUND", `account '${account}' no longer exists (clamux account ls)`);
   let settings: string | undefined;
-  if (agent === "agy") {
+  if (agent !== "claude") {
     try {
-      writeAgyHooks();
+      if (agent === "codex") updateCodexHooks(hookCommand("codex"), false, accountDir);
+      else writeAgyHooks();
     } catch (e) {
       return fail("HOST_FAILED", e instanceof Error ? e.message : String(e));
     }
@@ -550,8 +581,8 @@ async function startHost(
     stdio: "ignore",
     windowsHide: true,
     cwd,
-    // Claude Code keeps an account's login, state and conversations in its config directory.
-    env: childEnv({ CLAMUX_NAME: name, CLAMUX_ID: crypto.randomBytes(6).toString("hex"), CLAMUX_NOTIFY: notify ? "1" : "0", ...(accountDir ? { CLAUDE_CONFIG_DIR: accountDir } : {}) }),
+    // Account settings are scoped to this host and its agent.
+    env: childEnv({ CLAMUX_NAME: name, CLAMUX_ID: crypto.randomBytes(6).toString("hex"), CLAMUX_NOTIFY: notify ? "1" : "0", ...(accountDir ? accountEnv(agent, accountDir) : {}) }),
   });
   let hostExited = false;
   host.on("exit", () => (hostExited = true));
@@ -561,7 +592,7 @@ async function startHost(
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (readRegistry(name)) {
-      writeStatus(name, { state: "starting", agent, cwd, tool: null });
+      if (!readStatus(name)) writeStatus(name, { state: "starting", agent, cwd, tool: null });
       return { ok: true };
     }
     if (hostExited) break;

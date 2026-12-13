@@ -49,6 +49,7 @@ interface Entry {
   timestamp?: string;
   created_at?: string;
   isSidechain?: boolean;
+  payload?: { type?: string; role?: string; phase?: string; message?: string; content?: unknown; last_agent_message?: string };
   content?: unknown;
   message?: { content?: unknown };
 }
@@ -86,6 +87,20 @@ export function lastAnswer(file: string, sinceMs = 0): string | null {
     try {
       e = JSON.parse(lines[i] as string) as Entry;
     } catch {
+      continue;
+    }
+    // Codex records both an event and a response item for the same message.
+    if (e.type === "event_msg" || e.type === "response_item") {
+      if (e.timestamp && Date.parse(e.timestamp) < sinceMs) break;
+      const p = e.payload;
+      if (p?.type === "user_message" || p?.type === "task_started" || p?.role === "user" || p?.type === "turn_aborted") break;
+      if (p?.type === "task_complete" && typeof p.last_agent_message === "string") return p.last_agent_message || null;
+      if (p?.phase === "commentary") continue;
+      if (p?.type === "agent_message" && typeof p.message === "string") return p.message;
+      if (p?.type === "message" && p.role === "assistant" && Array.isArray(p.content)) {
+        const text = p.content.filter(b => b?.type === "output_text" && typeof b.text === "string").map(b => b.text).join("\n");
+        if (text) return text;
+      }
       continue;
     }
     if (e.type === "PLANNER_RESPONSE" || e.type === "USER_INPUT") {

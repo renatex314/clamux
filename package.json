@@ -1,7 +1,7 @@
 {
   "name": "@renatex314/clamux",
-  "version": "0.12.0",
-  "description": "Dashboard, CLI and SDK to run multiple Claude Code sessions with live working/idle status (macOS, Linux, Windows)",
+  "version": "0.13.0",
+  "description": "Dashboard, CLI and SDK to run Claude Code, Codex and Antigravity CLI sessions with live working/idle status (macOS, Linux, Windows)",
   "type": "module",
   "bin": {
     "clamux": "dist/cli.js"
@@ -57,6 +57,8 @@
   "keywords": [
     "claude",
     "claude-code",
+    "codex",
+    "antigravity",
     "sdk",
     "cli",
     "tui",

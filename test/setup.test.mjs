@@ -22,7 +22,7 @@ if (process.platform === "win32") {
 const run = (args, pathDirs = [bin]) =>
   spawnSync(process.execPath, [cli, ...args], {
     encoding: "utf8",
-    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, CLAUDE_CONFIG_DIR: "", PATH: [...pathDirs, path.dirname(process.execPath)].join(path.delimiter) },
+    env: { ...process.env, CODEX_HOME: path.join(tmp, "codex-home"), HOME: tmp, USERPROFILE: tmp, CLAUDE_CONFIG_DIR: "", PATH: [...pathDirs, path.dirname(process.execPath)].join(path.delimiter) },
   });
 const logged = () => (fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split(/\r?\n/).map((l) => l.trim()) : []);
 const skill = path.join(tmp, ".claude/skills/clamux/SKILL.md");
@@ -138,5 +138,37 @@ describe("clamux setup", () => {
 
     fs.rmSync(path.dirname(hooks), { recursive: true, force: true });
     fs.rmSync(agyShim, { force: true });
+  });
+
+  test("Codex-only setup is repeatable, preserves other hooks and refuses malformed hooks", () => {
+    const dir = path.join(tmp, "codex-bin");
+    fs.mkdirSync(dir);
+    const shim = process.platform === "win32" ? "codex.cmd" : "codex";
+    fs.copyFileSync(path.join(bin, shim.replace("codex", "claude")), path.join(dir, shim));
+    fs.rmSync(calls, { force: true });
+    const hooks = path.join(tmp, "codex-home/hooks.json");
+    const skill = path.join(tmp, ".agents/skills/clamux/SKILL.md");
+    fs.mkdirSync(path.dirname(hooks), { recursive: true });
+    const original = { hooks: { Stop: [{ hooks: [{ type: "command", command: "echo hi" }] }] } };
+    fs.writeFileSync(hooks, JSON.stringify(original));
+    for (let i = 0; i < 2; i++) {
+      const r = run(["setup"], [dir]);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.match(r.stdout, /\/hooks/);
+    }
+    assert.equal(logged()[0], `mcp add clamux -- ${process.execPath} ${cli} mcp`);
+    assert.match(fs.readFileSync(skill, "utf8"), /codex/);
+    const merged = JSON.parse(fs.readFileSync(hooks, "utf8"));
+    assert.equal(merged.hooks.Stop.length, 2);
+    assert.match(merged.hooks.PermissionRequest[0].hooks[0].command, /hook codex$/);
+    assert.equal(run(["setup", "--remove"], [dir]).status, 0);
+    assert.equal(logged().at(-1), "mcp remove clamux");
+    assert.equal(fs.existsSync(skill), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(hooks, "utf8")), original);
+    for (const invalid of ["{", '{"hooks":{"Stop":false}}']) {
+      fs.writeFileSync(hooks, invalid);
+      assert.equal(run(["setup"], [dir]).status, 1);
+      assert.equal(fs.readFileSync(hooks, "utf8"), invalid);
+    }
   });
 });

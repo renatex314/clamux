@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { accountEnv } from "./accounts.js";
+import { parseAgent } from "./saved.js";
 import { runHook } from "./hook.js";
 import { fmtAge, snapshot, type DisplayState } from "./status.js";
 import { attachSession } from "./attach.js";
@@ -15,10 +17,10 @@ import {
   resumeSession, sendPrompt, setGroup, writeConfig, type HandoffPolicy, type Result,
 } from "./sessions.js";
 
-const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) sessions, with live working/idle status.
+const HELP = `clamux - manage multiple Claude Code, Codex and Antigravity CLI (agy) sessions, with live working/idle status.
 
   clamux                          open the interactive dashboard (TUI)
-  clamux new <name> [dir] [-g <group>] [-A <account>] [-a claude|agy] [-s <session id>] [-d] [--notify|--no-notify] [-- <agent args>]
+  clamux new <name> [dir] [-g <group>] [-A <account>] [-a claude|codex|agy] [-s <session id>] [-d] [--notify|--no-notify] [-- <agent args>]
   clamux ls
   clamux attach <name>            (detach with Ctrl-b d)
   clamux send <name> <prompt...> [--force]
@@ -32,24 +34,24 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
   clamux forget <name>            delete a stopped session and its saved record
   clamux clean                    remove status files of sessions that are gone
   clamux group ls                 list groups and their defaults
-  clamux group set <group> [--dir <dir>|--no-dir] [-A <account>|--no-account] [-a claude|agy] [--notify|--no-notify]
+  clamux group set <group> [--dir <dir>|--no-dir] [-A <account>|--no-account] [-a claude|codex|agy] [--notify|--no-notify]
                   [--effort low|medium|high|xhigh|max|--no-effort] [--handoff-at <tokens>] [--handoff suggest|auto|off]
                   [--handoff-idle|--no-handoff-idle] [--handoff-model <model>] [--mcp a,b|--all-mcp]
                   [--disable-plugin <id>...|--all-plugins] [-- <agent args>]
                                   create a group, or change its defaults for new sessions
   clamux group rm <group>         delete a group (its sessions stay, without a group)
   clamux group move <name> [group]  put a session in a group (no group: take it out)
-  clamux account ls               list Claude Code accounts and who is logged in to each
-  clamux account add <name> [--dir <claude config dir>] [--no-share]
-                                  add an account (its own Claude Code config directory), then log in to it
-  clamux account login <name>     run Claude Code in that account to log in (or switch the login)
+  clamux account ls               list named accounts and their agents
+  clamux account add <name> [-a claude|codex|agy] [--dir <config dir>] [--no-share]
+                                  register a login directory for this agent
+  clamux account login <name>     log in through Claude Code, Codex or gcloud (agy)
   clamux account rm <name>        unregister an account (its directory stays on disk)
-  clamux mcp                      run as an MCP server on stdio (for Claude Code, agy, and other MCP clients)
+  clamux mcp                      run as an MCP server on stdio (for Claude Code, Codex, agy, and other MCP clients)
   clamux config                   show the settings that apply to every session
   clamux config skip-permissions on|off
                                   start every Claude Code session with --dangerously-skip-permissions
   clamux notify                   show a test desktop notification (and why it failed, if it did)
-  clamux stats [--days N] [-A <account>] [-g <group>] [--json]
+  clamux stats [--agy-quota] [--days N] [-A <account>] [-g <group>] [--json]
                                   usage: limits, cost per day/project/model, tools, where the limit goes
   clamux handoff <name> [--model <model>] [--yes]
                                   continue a long conversation in a fresh one, from a summary it writes itself
@@ -62,7 +64,7 @@ const HELP = `clamux - manage multiple Claude Code and Antigravity CLI (agy) ses
   clamux setup [--remove]         register the MCP server, the usage skill and the Claude Code plugin
 
 Status comes from lifecycle hooks (loaded per session via \`claude --settings\` for Claude Code,
-and \`~/.gemini/config/hooks.json\` for Antigravity CLI).`;
+\`$CODEX_HOME/hooks.json\` for Codex, and \`~/.gemini/config/hooks.json\` for Antigravity CLI).`;
 
 /** The help text, with the logo above it when printing in color to a terminal. */
 function helpText(): string {
@@ -161,13 +163,13 @@ function group([sub, ...rest]: string[], agentArgs: string[]): void {
         },
       });
       const [name] = positionals;
-      if (!name) die("usage: clamux group set <group> [--dir <dir>|--no-dir] [-A <account>|--no-account] [-a claude|agy] [--notify|--no-notify] [--no-args | -- <agent args>]");
+      if (!name) die("usage: clamux group set <group> [--dir <dir>|--no-dir] [-A <account>|--no-account] [-a claude|codex|agy] [--notify|--no-notify] [--no-args | -- <agent args>]");
       const isNew = !readGroups()[name];
       must(setGroup(name, {
         dir: values["no-dir"] ? null : values.dir,
         // A new group notifies, like a session started from the CLI.
         notify: values["no-notify"] ? false : values.notify || isNew ? true : undefined,
-        agent: values.agent as "claude" | "agy" | "gemini" | undefined,
+        agent: values.agent as "claude" | "codex" | "agy" | "gemini" | undefined,
         args: values["no-args"] ? null : agentArgs.length ? agentArgs : undefined,
         account: values["no-account"] ? null : values.account,
         effort: values["no-effort"] ? null : values.effort,
@@ -207,22 +209,23 @@ function account([sub, ...rest]: string[]): void {
       for (const n of Object.keys(accounts).sort()) {
         const a = accounts[n]!;
         const ss = users.get(n) ?? [];
-        console.log(`${n}  ${who(a.dir)}  ${shown(a.dir)}${ss.length ? `\n  sessions: ${ss.sort().join(", ")}` : ""}`);
+        console.log(`${n}  ${a.agent && a.agent !== "claude" ? a.agent : who(a.dir)}  ${shown(a.dir)}${ss.length ? `\n  sessions: ${ss.sort().join(", ")}` : ""}`);
       }
       if (!Object.keys(accounts).length) console.log("\nno other accounts (clamux account add <name>)");
       return;
     }
     case "add": {
       const { values, positionals } = parseArgs({
-        args: rest, allowPositionals: true, options: { dir: { type: "string" }, "no-share": { type: "boolean" } },
+        args: rest, allowPositionals: true, options: { agent: { type: "string", short: "a" }, dir: { type: "string" }, "no-share": { type: "boolean" } },
       });
       const [name] = positionals;
-      if (!name) die("usage: clamux account add <name> [--dir <claude config dir>] [--no-share]");
-      const r = addAccount(name, { dir: values.dir, share: !values["no-share"] });
+      if (!name) die("usage: clamux account add <name> [-a claude|codex|agy] [--dir <config dir>] [--no-share]");
+      const agent = parseAgent(values.agent);
+      const r = addAccount(name, { agent, dir: values.dir, share: !values["no-share"] });
       if (!r.ok) die(r.error);
       console.log(`added account '${name}' (${shown(r.dir)})`);
       if (r.shared.length) console.log(`shared with the default account: ${r.shared.join(", ")}`);
-      if (accountEmail(r.dir)) return void console.log(`logged in as ${accountEmail(r.dir)}`);
+      if (agent === "claude" && accountEmail(r.dir)) return void console.log(`logged in as ${accountEmail(r.dir)}`);
       console.log(`next: clamux account login ${name}   (then: clamux new <session> -A ${name})`);
       return;
     }
@@ -230,6 +233,15 @@ function account([sub, ...rest]: string[]): void {
       const name = rest[0] ?? die("usage: clamux account login <name>");
       const a = readAccounts()[name] ?? die(`no account '${name}' (clamux account ls)`);
       if (!process.stdin.isTTY) die("logging in needs an interactive terminal");
+      if (a.agent === "codex" || a.agent === "agy") {
+        const google = a.agent === "agy";
+        const cmd = google ? "gcloud" : "codex";
+        const args = google ? ["auth", "application-default", "login"] : ["login"];
+        const env = google ? { CLOUDSDK_CONFIG: a.dir } : accountEnv("codex", a.dir);
+        const r = spawnSync(cmd, args, { stdio: "inherit", env: childEnv(env), shell: process.platform === "win32" });
+        if (r.error || r.status !== 0) die(`${cmd} login failed: ${r.error?.message ?? r.status}`);
+        return;
+      }
       console.log(`starting Claude Code in account '${name}': log in (or run /login), then exit with /exit or Ctrl-c twice`);
       const r = spawnSync("claude", [], {
         stdio: "inherit", cwd: os.homedir(), env: childEnv({ CLAUDE_CONFIG_DIR: a.dir }), shell: process.platform === "win32",
@@ -327,11 +339,11 @@ async function main(): Promise<void> {
         },
       });
       const [name, dir] = positionals;
-      if (!name) die("usage: clamux new <name> [dir] [-g <group>] [-A <account>] [-a claude|agy] [-s <session id>] [-d] [--notify|--no-notify] [-- <agent args>]");
+      if (!name) die("usage: clamux new <name> [dir] [-g <group>] [-A <account>] [-a claude|codex|agy] [-s <session id>] [-d] [--notify|--no-notify] [-- <agent args>]");
       must(await createSession(name, dir, {
         // Notifications are on by default, unless the group says otherwise.
         notify: values["no-notify"] ? false : values.notify ? true : (values.group ? readGroups()[values.group]?.notify : undefined) ?? true,
-        agent: values.agent as "claude" | "agy" | "gemini" | undefined,
+        agent: values.agent as "claude" | "codex" | "agy" | "gemini" | undefined,
         sessionId: values.session,
         group: values.group,
         account: values.account,

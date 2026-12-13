@@ -1,3 +1,8 @@
+import { agentLine, type AgentUsage } from "./agents.js";
+import { readOwners, recordLimits, recordOwner, writeLive, type Owner } from "./limits.js";
+import { codexHome } from "../codex.js";
+import { createHash } from "node:crypto";
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { defaultClaudeDir, readAccounts } from "../accounts.js";
@@ -10,7 +15,7 @@ import { costOf, priceFor, shortModel } from "./pricing.js";
  * undocumented: every field is read defensively, and a line that does not parse is skipped.
  */
 
-export interface ModelAgg { req: number; input: number; cw: number; cr: number; out: number; cost: number }
+export interface ModelAgg { unpriced?: number; estimated?: number; saved?: number; req: number; input: number; cw: number; cr: number; out: number; cost: number }
 
 /** Where the cost of a day went (USD at API prices). */
 export interface Econ {
@@ -44,6 +49,7 @@ export interface DayAgg {
 }
 
 export interface FileEntry {
+  agent?: AgentUsage;
   account: string;
   /** The project directory the conversation ran in (from the transcript), or the folder name Claude Code gave it. */
   project: string;
@@ -82,7 +88,7 @@ export interface Index {
   scannedAt: number;
 }
 
-const INDEX_VERSION = 3;
+const INDEX_VERSION = 4;
 const INDEX_FILE = () => path.join(USAGE_DIR, "index.json");
 /** Gaps between events up to this long count as active time; the prompt cache also lives this long. */
 export const IDLE_GAP_S = 5 * 60;
@@ -130,14 +136,15 @@ function newEntry(account: string, file: string, sub: boolean): FileEntry {
 /** Applies one transcript line to the file's entry. */
 export function applyLine(e: FileEntry, line: string): void {
   // Cheap filter before parsing: most of a transcript is not needed.
-  if (!line.includes('"assistant"') && !line.includes('"user"') && !line.includes("compact_boundary")) return;
+  if (!e.agent && !line.includes('"assistant"') && !line.includes('"user"') && !line.includes("compact_boundary")) return;
   let ev: Record<string, unknown>;
   try {
     ev = JSON.parse(line) as Record<string, unknown>;
   } catch {
     return;
   }
-  const ts = Date.parse(String(ev.timestamp ?? "")) || 0;
+  if (!ev || typeof ev !== "object") return;
+  const ts = Date.parse(String(ev.timestamp ?? ev.created_at ?? "")) || 0;
   if (!e.sessionId && typeof ev.sessionId === "string") e.sessionId = ev.sessionId;
   if (typeof ev.cwd === "string" && ev.cwd && (e.project === "" || !path.isAbsolute(e.project))) e.project = ev.cwd;
   if (ev.type === "system" && ev.subtype === "compact_boundary") {
@@ -150,6 +157,10 @@ export function applyLine(e: FileEntry, line: string): void {
     const d = day(e, ts);
     if (e.lastTs && ts > e.lastTs && ts - e.lastTs <= IDLE_GAP_S * 1000) d.activeS += (ts - e.lastTs) / 1000;
     if (ts > e.lastTs) e.lastTs = ts;
+  }
+  if (e.agent) {
+    if (ts) agentLine(e, e.agent, ev, ts, day(e, ts));
+    return;
   }
   const msg = (ev.message ?? {}) as { id?: string; model?: string; content?: unknown; usage?: Record<string, unknown> };
   const content = msg.content;
@@ -256,7 +267,7 @@ function day(e: FileEntry, ts: number): DayAgg {
 /** The config directories to read: the default login and every account clamux knows. */
 export function accountDirs(): Array<{ account: string; dir: string }> {
   const out = [{ account: "default", dir: defaultClaudeDir() }];
-  for (const [name, a] of Object.entries(readAccounts())) out.push({ account: name, dir: a.dir });
+  for (const [name, a] of Object.entries(readAccounts())) if (!a.agent || a.agent === "claude") out.push({ account: name, dir: a.dir });
   return out;
 }
 
@@ -359,6 +370,7 @@ export function scan(now = Date.now()): Index {
       }
     }
   }
+  scanOtherAgents(idx, seen, now);
   for (const f of Object.keys(idx.files)) if (!seen.has(f)) delete idx.files[f];
   idx.scannedAt = now;
   try {
@@ -382,4 +394,75 @@ export function transcriptCost(file: string): number {
   let cost = 0;
   for (const d of Object.values(e.days)) for (const m of Object.values(d.models)) cost += m.cost;
   return cost;
+}
+
+type Source = { agent: "codex" | "agy"; account: string; sessionId: string; cwd?: string };
+
+function readAgentFile(file: string, source: Source, st: fs.Stats, prior?: FileEntry): FileEntry {
+  const e = prior?.agent?.kind === source.agent && st.size >= prior.size && prior.sessionId === source.sessionId
+    ? prior : newEntry(source.account, file, false);
+  e.agent ??= { kind: source.agent };
+  e.account = source.account;
+  e.sessionId = source.sessionId;
+  if (source.cwd) e.project = source.cwd;
+  if (st.size !== e.size || st.mtimeMs !== e.mtimeMs) scanFile(e, file, st);
+  return e;
+}
+
+/** A hook updates only its own file, independent of the dashboard's full history scan. */
+export function recordAgentUsage(file: string, source: Source, name: string, group: string | null): void {
+  const owner: Owner = { name, group, file, agent: source.agent, cwd: source.cwd, account: source.account };
+  recordOwner(source.sessionId, owner);
+  const dir = path.join(USAGE_DIR, "agents");
+  const cache = path.join(dir, createHash("sha256").update(file).digest("hex") + ".json");
+  let prior: FileEntry | undefined;
+  try { prior = JSON.parse(fs.readFileSync(cache, "utf8")) as FileEntry; } catch { /* first turn */ }
+  const e = readAgentFile(file, source, fs.statSync(file), prior);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = cache + "." + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(e));
+  fs.renameSync(tmp, cache);
+  const size = e.agent?.window ?? 0;
+  writeLive({
+    t: Date.now(), name, group, account: source.account, agent: source.agent, model: e.lastModel || source.agent,
+    ctx: e.lastCtx, initialCtx: e.base, ctxSize: size, ctxPct: size ? 100 * e.lastCtx / size : 0, cost: e.agent?.cost ?? 0,
+    sessionId: source.sessionId, transcriptPath: file, estimated: e.agent?.estimated,
+  });
+  if (e.agent?.limits) recordLimits(source.account === "default" ? "codex.default" : source.account, e.agent.limits);
+}
+
+function scanOtherAgents(idx: Index, seen: Set<string>, now: number): void {
+  const sources = new Map<string, Source>();
+  const homes = new Map([[codexHome(), "default"]]);
+  for (const [account, a] of Object.entries(readAccounts())) if (a.agent === "codex") homes.set(a.dir, account);
+  for (const [home, account] of homes) {
+    const root = path.join(home, "sessions");
+    if (!fs.existsSync(root)) continue;
+    try {
+      for (const rel of fs.readdirSync(root, { recursive: true, encoding: "utf8" })) {
+        const id = /^rollout-.*-([a-f0-9-]{36})\.jsonl$/i.exec(path.basename(rel))?.[1];
+        if (id) sources.set(path.join(root, rel), { agent: "codex", account, sessionId: id });
+      }
+    } catch { /* unreadable account */ }
+  }
+  const brain = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+  if (fs.existsSync(brain)) {
+    try {
+      for (const id of fs.readdirSync(brain)) {
+        const file = path.join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+        sources.set(file, { agent: "agy", account: "default", sessionId: id });
+      }
+    } catch { /* unreadable history */ }
+  }
+  for (const [sessionId, o] of Object.entries(readOwners())) {
+    if (o.agent && o.file) sources.set(o.file, { agent: o.agent, account: o.account, cwd: o.cwd, sessionId });
+  }
+  for (const [file, source] of sources) {
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile() || now - st.mtimeMs > MAX_AGE_DAYS * 86400_000) continue;
+      idx.files[file] = readAgentFile(file, source, st, idx.files[file]);
+      seen.add(file);
+    } catch { /* missing or unreadable transcript */ }
+  }
 }

@@ -1,11 +1,13 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { HANDOFF_DIR } from "./paths.js";
 import { liveSessions } from "./registry.js";
 import { readSaved, updateSaved } from "./saved.js";
-import { fail, sendPrompt, type Result } from "./sessions.js";
+import { lastAnswer } from "./transcript.js";
+import { createSession, forgetSession, killSession, renameSession, fail, sendPrompt, type Result } from "./sessions.js";
 import { activeJobs, describe, describeJobs, readStatus } from "./status.js";
-import { readLive } from "./usage/limits.js";
+import { readLive, removeLive, writeLive } from "./usage/limits.js";
 
 /**
  * Handoff: a long conversation continues in a fresh one. Every request re-reads the whole context, so after a
@@ -109,15 +111,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Waits for the turn that started after `t0` (seconds) to end. */
 async function waitTurn(name: string, t0: number, timeoutMs: number): Promise<Result> {
   const deadline = Date.now() + timeoutMs;
-  let started = false;
   while (Date.now() < deadline) {
     const st = readStatus(name);
     if (!liveSessions().has(name)) return fail("NOT_FOUND", `'${name}' stopped`);
     if (st?.state === "waiting") return fail("BUSY", `'${name}' is waiting for input (a permission prompt?): answer it, then retry`);
-    if (st && (st.updated ?? 0) >= t0) {
-      if (st.state === "working") started = true;
-      if (started && st.state === "idle") return { ok: true };
-    }
+    if (st?.state === "idle" && (st.since ?? 0) >= t0) return { ok: true };
     await sleep(300);
   }
   return fail("TIMEOUT", `'${name}' did not finish writing the handoff document in time`);
@@ -130,7 +128,6 @@ export async function prepareHandoff(name: string, timeoutMs = 10 * 60_000): Pro
   const no = (code: Parameters<typeof fail>[0], msg: string) => fail(code, msg) as Extract<Result, { ok: false }>;
   if (!liveSessions().has(name)) return no("NOT_FOUND", `no live session '${name}'`);
   const row = describe(name, liveSessions());
-  if (row.agent !== "claude") return no("INVALID", "handoff works with Claude Code sessions");
   if (row.state !== "idle") return no("BUSY", `'${name}' is ${row.state}; a handoff happens between turns`);
   if (handoffRunning(name)) return no("BUSY", `a handoff of '${name}' is already under way`);
   const gen = generation(name);
@@ -140,13 +137,28 @@ export async function prepareHandoff(name: string, timeoutMs = 10 * 60_000): Pro
   const failed = (r: Extract<Result, { ok: false }>) => (endHandoff(name), r);
   fs.rmSync(file, { force: true });
   const t0 = Date.now() / 1000;
-  const sent = await sendPrompt(name, handoffPrompt(file));
+  // Let clamux write the file outside the workspace. These agents need no extra filesystem permissions.
+  const prompt = row.agent === "claude" ? handoffPrompt(file) : [
+    "[clamux handoff] Write a handoff document for a fresh conversation as your final reply. Do not use tools.",
+    "Include the goal, decisions and reasons, files and paths, current state and tests, next steps and user preferences.",
+    "Use at most 1500 words. Return only the document.",
+  ].join(" ");
+  const sent = await sendPrompt(name, prompt);
   if (!sent.ok) return failed(sent as Extract<Result, { ok: false }>);
   const done = await waitTurn(name, t0, timeoutMs);
   if (!done.ok) return failed(done as Extract<Result, { ok: false }>);
   let doc = "";
   try {
-    doc = fs.readFileSync(file, "utf8");
+    if (row.agent === "claude") doc = fs.readFileSync(file, "utf8");
+    else {
+      const st = readStatus(name);
+      for (let attempt = 0; attempt < 20; attempt++) {
+        doc = st?.codexReply ?? (st?.transcript_path ? lastAnswer(st.transcript_path, t0 * 1000) : null) ?? "";
+        if (doc) break;
+        await sleep(100);
+      }
+      if (doc.trim().length >= 40) atomicWrite(file, doc);
+    }
   } catch {
     // checked below
   }
@@ -169,6 +181,9 @@ async function clearAndResume(name: string, opts: { model?: string; timeoutMs?: 
   const file = docFile(name, gen);
   if (!fs.existsSync(file)) return no("NOT_FOUND", `no handoff document for '${name}' (prepare it first)`);
   const saved = readSaved(name);
+  if (saved?.agent === "codex" || saved?.agent === "agy") {
+    return replaceConversation(name, file, gen, opts.model, opts.timeoutMs ?? 30_000);
+  }
   const pending: Pending = { doc: file, gen: gen + 1, from: saved?.sessionId ?? null, at: Date.now(), ...(opts.model ? { model: opts.model } : {}) };
   atomicWrite(pendingFile(name), JSON.stringify(pending));
   const cleared = await sendPrompt(name, "/clear");
@@ -232,4 +247,75 @@ export function estimateHandoff(ctx: number, growth: number, horizon = 30): { ke
   }
   const cost = ctx + HANDOFF_CONTEXT;
   return { keep, after, cost, saving: keep > 0 ? Math.max(0, 1 - (after + cost) / keep) : 0 };
+}
+
+/** Start a replacement alongside the original. A failed startup leaves the original session running. */
+async function replaceConversation(name: string, file: string, gen: number, model: string | undefined, timeout: number) {
+  const original = readSaved(name)!;
+  const initial = readStatus(name);
+  const id = randomUUID().slice(0, 12);
+  const next = `handoff-${id}`;
+  const previous = `previous-${id}`;
+  const no = (error: string) => ({ ok: false as const, code: "HOST_FAILED" as const, error });
+  const unchanged = () => initial?.state === "idle" && readStatus(name)?.since === initial.since && liveSessions().has(name);
+  if (!unchanged()) return no("the source session is no longer idle");
+  const args: string[] = [];
+  for (let i = 0; i < original.claudeArgs.length; i++) {
+    const arg = original.claudeArgs[i]!;
+    if (model && (arg === "--model" || (original.agent === "codex" && arg === "-m"))) { i++; continue; }
+    if (model && arg.startsWith("--model=")) continue;
+    if (original.agent === "codex" && i === 0 && (arg === "resume" || arg === "fork")) {
+      return no("use clamux -s to import conversations before handing them off");
+    }
+    if (original.agent === "agy" && ["--conversation", "--resume", "-r"].includes(arg)) { i++; continue; }
+    if (original.agent === "agy" && ["--continue", "-c"].includes(arg)) continue;
+    args.push(arg);
+  }
+  if (model) args.push("--model", model);
+  const doc = fs.readFileSync(file, "utf8");
+  const oldLive = readLive(name);
+  const created = await createSession(next, original.cwd, {
+    agent: original.agent, group: original.group ?? undefined, account: original.account ?? "",
+    notify: original.notify, claudeArgs: args,
+  });
+  if (!created.ok) return created;
+  try {
+    const deadline = Date.now() + timeout;
+    while (readStatus(next)?.state === "starting" && liveSessions().has(next) && Date.now() < deadline) await sleep(100);
+    if (readStatus(next)?.state !== "idle") return no(`replacement did not become ready; kept '${name}'`);
+    if (!unchanged() || (original.sessionId && readSaved(next)?.sessionId === original.sessionId)) {
+      return no("source changed or the replacement resumed the source conversation");
+    }
+    const t0 = Date.now() / 1000;
+    const sent = await sendPrompt(next, handoffContext(name, gen + 1, doc) + "\n\n" + RESUME_PROMPT);
+    if (!sent.ok) return sent;
+    // agy creates the conversation on the first prompt. Wait for the new id before retiring the old host.
+    const ready = await waitTurn(next, t0, timeout);
+    if (!ready.ok) return no(`replacement did not finish the handoff; kept '${name}'`);
+    const newId = readSaved(next)?.sessionId;
+    if (!newId || newId === original.sessionId || !liveSessions().has(next) || !unchanged()) {
+      return no(`could not confirm a new conversation; kept '${name}'`);
+    }
+    const moved = await renameSession(name, previous);
+    if (!moved.ok) return moved;
+    const promoted = await renameSession(next, name);
+    if (!promoted.ok) {
+      await renameSession(previous, name);
+      return promoted;
+    }
+    updateSaved(name, { generation: gen + 1 });
+    const history = readHistory(name);
+    history.push({ gen, doc: file, sessionId: original.sessionId, transcriptPath: original.transcriptPath, at: Date.now(), ctx: oldLive?.ctx ?? 0 });
+    atomicWrite(historyFile(name), JSON.stringify(history, null, 2));
+    const live = readLive(next);
+    if (live) writeLive({ ...live, name });
+    else if (readLive(name)?.sessionId === original.sessionId) removeLive(name);
+    await killSession(previous);
+    forgetSession(previous);
+    return { ok: true as const, gen: gen + 1 };
+  } finally {
+    if (liveSessions().has(next)) await killSession(next);
+    forgetSession(next);
+    removeLive(next);
+  }
 }

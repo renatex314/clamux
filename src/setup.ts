@@ -6,7 +6,9 @@ import { childEnv } from "./env.js";
 import { createRequire } from "node:module";
 import { HOME_DIR, selfPath } from "./paths.js";
 import { MARKETPLACE, PLUGIN, writePlugin } from "./plugin.js";
-import { agyHooksFile, removeAgyHooks, writeAgyHooks } from "./sessions.js";
+import { readAccounts } from "./accounts.js";
+import { updateCodexHooks } from "./codex.js";
+import { hookCommand, agyHooksFile, removeAgyHooks, writeAgyHooks } from "./sessions.js";
 import { SKILL_MD } from "./skill.js";
 
 const SERVER = "clamux";
@@ -16,6 +18,7 @@ const claudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(),
 const skillFile = () => path.join(claudeDir(), "skills", SERVER, "SKILL.md");
 /** Where setup writes the plugin marketplace it installs. */
 const pluginDir = () => path.join(HOME_DIR, "plugin");
+const codexSkillFile = () => path.join(os.homedir(), ".agents", "skills", SERVER, "SKILL.md");
 const agySkillFile = () => path.join(os.homedir(), ".gemini", "config", "skills", SERVER, "SKILL.md");
 
 function runCli(bin: string, args: string[]): { ok: boolean; out: string } {
@@ -50,8 +53,50 @@ export function setup(): { ok: boolean; lines: string[] } {
   const lines: string[] = [];
   let ok = true;
 
-  claude(["mcp", "remove", SERVER, "--scope", "user"]); // replace any earlier registration; "not found" is fine
   const cmd = serverCommand();
+  if (onPath("claude") || !onPath("codex")) ok = setupClaude(cmd, lines);
+  if (onPath("codex")) {
+    const added = runCli("codex", ["mcp", "add", SERVER, "--", ...cmd]);
+    if (added.ok) lines.push(`registered the MCP server in Codex: ${cmd.join(" ")}`);
+    else {
+      ok = false;
+      lines.push(`could not register the MCP server in Codex: ${added.out}`);
+    }
+    try {
+      updateCodexHooks(hookCommand("codex"));
+      fs.mkdirSync(path.dirname(codexSkillFile()), { recursive: true });
+      fs.writeFileSync(codexSkillFile(), SKILL_MD);
+      lines.push("installed the Codex skill and status hooks. Review and trust the clamux commands in /hooks, then restart Codex.");
+    } catch (e) {
+      ok = false;
+      lines.push(`could not install Codex integration: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  if (onPath("agy")) {
+    runCli("agy", ["mcp", "remove", SERVER]);
+    const agyAdded = runCli("agy", ["mcp", "add", SERVER, "--", ...cmd]);
+    if (agyAdded.ok) lines.push(`registered the MCP server in agy: ${cmd.join(" ")}`);
+    else lines.push(`could not register the MCP server in agy: ${agyAdded.out}`);
+    fs.mkdirSync(path.dirname(agySkillFile()), { recursive: true });
+    fs.writeFileSync(agySkillFile(), SKILL_MD);
+    lines.push(`installed the agy usage skill: ${agySkillFile()}`);
+    try {
+      writeAgyHooks();
+      lines.push(`installed the agy status hooks: ${agyHooksFile()}`);
+    } catch (e) {
+      ok = false;
+      lines.push(`could not install the agy status hooks: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  if (ok) lines.push("restart your agent CLI (or run /mcp) to pick it up.");
+  return { ok, lines };
+}
+
+function setupClaude(cmd: string[], lines: string[]): boolean {
+  let ok = true;
+  claude(["mcp", "remove", SERVER, "--scope", "user"]); // replace any earlier registration; "not found" is fine
   const added = claude(["mcp", "add", "--scope", "user", SERVER, "--", ...cmd]);
   if (added.ok) {
     lines.push(`registered the MCP server for all projects: ${cmd.join(" ")}`);
@@ -82,25 +127,7 @@ export function setup(): { ok: boolean; lines: string[] } {
     lines.push(`  install it yourself: claude plugin marketplace add ${pluginDir()} && claude plugin install ${PLUGIN}@${MARKETPLACE}`);
   }
 
-  if (onPath("agy")) {
-    runCli("agy", ["mcp", "remove", SERVER]);
-    const agyAdded = runCli("agy", ["mcp", "add", SERVER, "--", ...cmd]);
-    if (agyAdded.ok) lines.push(`registered the MCP server in agy: ${cmd.join(" ")}`);
-    else lines.push(`could not register the MCP server in agy: ${agyAdded.out}`);
-    fs.mkdirSync(path.dirname(agySkillFile()), { recursive: true });
-    fs.writeFileSync(agySkillFile(), SKILL_MD);
-    lines.push(`installed the agy usage skill: ${agySkillFile()}`);
-    try {
-      writeAgyHooks();
-      lines.push(`installed the agy status hooks: ${agyHooksFile()}`);
-    } catch (e) {
-      ok = false;
-      lines.push(`could not install the agy status hooks: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  if (ok) lines.push("restart Claude Code / agy (or run /mcp) to pick it up.");
-  return { ok, lines };
+  return ok;
 }
 
 /** Undoes `setup`. */
@@ -127,5 +154,24 @@ export function unsetup(): { ok: boolean; lines: string[] } {
     lines.push(`removed the agy skill: ${agyDir}`);
   }
   if (removeAgyHooks()) lines.push(`removed the agy status hooks from ${agyHooksFile()}`);
-  return { ok: true, lines };
+  let ok = true;
+  if (onPath("codex")) {
+    const result = runCli("codex", ["mcp", "remove", SERVER]);
+    ok = result.ok;
+    lines.push(result.ok ? "removed the Codex MCP server registration" : `Codex MCP server: ${result.out}`);
+  }
+  try {
+    for (const a of Object.values(readAccounts())) {
+      if (a.agent === "codex") updateCodexHooks(hookCommand("codex"), true, a.dir);
+    }
+    if (updateCodexHooks(hookCommand("codex"), true)) lines.push("removed the Codex status hooks");
+    if (fs.existsSync(codexSkillFile()) && fs.readFileSync(codexSkillFile(), "utf8") === SKILL_MD) {
+      fs.unlinkSync(codexSkillFile());
+      lines.push("removed the Codex skill");
+    }
+  } catch (e) {
+    ok = false;
+    lines.push(`could not remove Codex integration: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return { ok, lines };
 }
