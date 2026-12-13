@@ -49,7 +49,7 @@ const HELP = `clamux - manage multiple Claude Code, Codex and Antigravity CLI (a
   clamux mcp                      run as an MCP server on stdio (for Claude Code, Codex, agy, and other MCP clients)
   clamux config                   show the settings that apply to every session
   clamux config skip-permissions on|off
-                                  start every Claude Code session with --dangerously-skip-permissions
+                                  skip tool approval prompts for Claude Code, Codex and Antigravity CLI
   clamux notify                   show a test desktop notification (and why it failed, if it did)
   clamux stats [--agy-quota] [--days N] [-A <account>] [-g <group>] [--json]
                                   usage: limits, cost per day/project/model, tools, where the limit goes
@@ -453,8 +453,8 @@ async function main(): Promise<void> {
       if (key !== "skip-permissions" || (value !== "on" && value !== "off")) die("usage: clamux config skip-permissions on|off");
       writeConfig({ skipPermissions: value === "on" });
       return void console.log(value === "on"
-        ? "Claude Code sessions now start with --dangerously-skip-permissions (from the next start or resume; Claude asks to confirm it once)"
-        : "Claude Code sessions start with normal permission prompts again (from the next start or resume)");
+        ? "Claude Code, Codex and Antigravity CLI will skip tool approval prompts on the next start or resume. Codex keeps its sandbox."
+        : "Claude Code, Codex and Antigravity CLI will use their own permission settings on the next start or resume.");
     }
     case "stats": {
       const { runStats } = await import("./usage/commands.js");

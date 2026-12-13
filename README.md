@@ -69,7 +69,7 @@ clamux new previous -a codex -s <uuid>  # import a local Codex conversation
 
 In the SDK use `cx.create("review", { agent: "codex" })`. In MCP pass `agent: "codex"` to `create_session`. Saved sessions use `codex resume`. Import by UUID looks for a rollout under `$CODEX_HOME/sessions` and reads its working directory.
 
-Claude remains the default. Codex keeps its own sandbox, approvals and login. All three agents support named accounts, usage reports and handoff. The Claude plugin commands and global skip-permissions setting still apply only to Claude.
+Claude remains the default. Codex keeps its own sandbox, approvals and login. All three agents support named accounts, usage reports and handoff. The Claude plugin commands apply only to Claude.
 
 ## Dashboard
 
@@ -424,7 +424,12 @@ A desktop notification fires when a session goes from working to idle, or needs 
 
 ## Settings
 
-`clamux config skip-permissions on` starts every Claude Code session with `--dangerously-skip-permissions` (agy sessions always run that way). It applies whenever a session starts or is resumed, so `off` takes effect on the next resume too; to use it for some sessions only, give a group the flag instead (`clamux group set <group> -- --dangerously-skip-permissions`). Claude Code asks you to confirm bypass mode the first time: attach to the session (or read its screen) and accept it once. `clamux config` shows the current settings, kept in `~/.clamux/config.json`.
+`clamux config skip-permissions on` skips tool approval prompts for all three agents on the next start or resume. Sessions already running keep their settings.
+
+- Claude Code and Antigravity CLI receive `--dangerously-skip-permissions`. Claude may ask you to confirm once.
+- Codex receives [`--ask-for-approval never`](https://developers.openai.com/codex/cli/reference/). Its sandbox and hook trust settings stay in effect. Commands the sandbox blocks can fail without a prompt. Explicit Codex approval flags passed to the session or group take precedence.
+
+`clamux config skip-permissions off` (the default) stops clamux from adding these flags. This also applies to Antigravity, which earlier releases always started with permission prompts disabled. Explicit session and group arguments still apply. Run `clamux config` to see the current setting in `~/.clamux/config.json`.
 
 Everything clamux keeps lives in `~/.clamux`. Set `CLAMUX_HOME` to use another directory, for a separate set of sessions (for example for tests or demos).
 

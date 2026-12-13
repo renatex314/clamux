@@ -537,6 +537,20 @@ export function cleanStale(): string[] {
   return stale;
 }
 
+/** Explicit Codex approval choices take precedence over the global default. */
+function skipPermissionPrompts(agent: Agent, args: string[]): string[] {
+  if (agent !== "codex") {
+    const flag = "--dangerously-skip-permissions";
+    return args.includes(flag) ? args : [flag, ...args];
+  }
+  const approvalFlags = ["--ask-for-approval", "--approve-for-me", "--not-so-yolo",
+    "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto"];
+  if (args.some(arg => arg.startsWith("-a") || approvalFlags.some(f => arg === f || arg.startsWith(f + "=")))) return args;
+  // Keep the subcommand and its conversation id together on resume and fork.
+  const at = args[0] === "resume" || args[0] === "fork" ? 2 : 0;
+  return [...args.slice(0, at), "--ask-for-approval", "never", ...args.slice(at)];
+}
+
 async function startHost(
   name: string, cwd: string, agent: Agent, claudeArgs: string[], notify: boolean, account: string | null,
 ): Promise<Result> {
@@ -568,8 +582,7 @@ async function startHost(
     claudeArgs = [...extra, ...claudeArgs];
   }
   // Applied at every start, not stored with the session, so turning it off also affects resumed sessions.
-  const skip = "--dangerously-skip-permissions";
-  if (agent === "claude" && readConfig().skipPermissions && !claudeArgs.includes(skip)) claudeArgs = [skip, ...claudeArgs];
+  if (readConfig().skipPermissions === true) claudeArgs = skipPermissionPrompts(agent, claudeArgs);
   removeStatus(name);
   removeRunFiles(name);
   fs.mkdirSync(RUN_DIR, { recursive: true });
