@@ -41,43 +41,99 @@ function atomicWrite(file: string, text: string): void {
   fs.renameSync(tmp, file);
 }
 
-function lastLine(file: string): string | null {
+/**
+ * The status line's `rate_limits` are those of the session's *last answer*, not the account's state now: a session
+ * that sits idle while others work keeps redrawing an old, lower percent (or a window that has reset since). Within
+ * one window usage never goes down, so a reading lower than one already seen in the same window, or from an earlier
+ * window, is stale. The two windows are judged apart: one reading can carry an old 5-hour figure and a new weekly one.
+ * `resetsAt` may wobble a little between answers; two windows of the same kind are at least their length apart, so
+ * anything within an hour is the same window.
+ */
+const SAME_WINDOW_MS = 3600_000;
+
+type Verdict = "news" | "same" | "stale";
+
+function judge(cur: Window | undefined, w: Window): Verdict {
+  if (!cur) return "news";
+  if (w.resetsAt > cur.resetsAt + SAME_WINDOW_MS) return "news"; // a later window
+  if (w.resetsAt < cur.resetsAt - SAME_WINDOW_MS) return "stale"; // an earlier one
+  return w.pct > cur.pct ? "news" : w.pct === cur.pct ? "same" : "stale";
+}
+
+/** A window cannot reset later than its length after a reading: anything else is garbage that would block the rest. */
+const sane = (t: number, w: Window, length: number) =>
+  Number.isFinite(w.pct) && Number.isFinite(w.resetsAt) && w.resetsAt <= t + length + SAME_WINDOW_MS;
+
+/** The readings of one window kind (in the order taken) without the stale ones. */
+export function freshPoints(points: Array<{ t: number; w: Window }>, length: number): Array<{ t: number; w: Window }> {
+  let cur: Window | undefined;
+  const out: Array<{ t: number; w: Window }> = [];
+  for (const p of points) {
+    if (!sane(p.t, p.w, length) || judge(cur, p.w) === "stale") continue;
+    cur = p.w;
+    out.push(p);
+  }
+  return out;
+}
+
+/** The snapshots in the last `bytes` of the file (enough to know the current windows without reading it all). */
+function tailSnapshots(file: string, bytes = 64 * 1024): Snapshot[] {
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
   } catch {
-    return null;
+    return [];
   }
+  let text: string;
   try {
     const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, 4096);
+    const len = Math.min(size, bytes);
     const buf = Buffer.alloc(len);
     fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString("utf8").split("\n").filter((l) => l.trim());
-    return lines[lines.length - 1] ?? null;
+    text = buf.toString("utf8");
+    // The first line is cut unless the read started at the beginning.
+    if (len < size) text = text.slice(text.indexOf("\n") + 1);
   } finally {
     fs.closeSync(fd);
   }
+  const out: Snapshot[] = [];
+  for (const l of text.split("\n")) {
+    if (!l.trim()) continue;
+    try {
+      out.push(JSON.parse(l) as Snapshot);
+    } catch {
+      // a torn line
+    }
+  }
+  return out;
 }
 
-/** Adds a snapshot for the account, unless the last one says the same and is recent. */
+const pointsOf = (snaps: Snapshot[], key: "five" | "seven") =>
+  snaps.flatMap((s) => (s[key] ? [{ t: s.t, w: s[key] }] : []));
+
+/**
+ * Adds a snapshot for the account. Stale windows in it are dropped (see `judge`); what is left is written when it
+ * says something new, and otherwise every 10 minutes, which is enough to tell "idle" from "no data".
+ */
 export function recordLimits(account: string, s: Snapshot): void {
   if (!s.five && !s.seven) return;
   const file = limitsFile(account);
-  const last = lastLine(file);
-  if (last) {
-    try {
-      const p = JSON.parse(last) as Snapshot;
-      const same = p.five?.pct === s.five?.pct && p.seven?.pct === s.seven?.pct
-        && p.five?.resetsAt === s.five?.resetsAt && p.seven?.resetsAt === s.seven?.resetsAt;
-      // Unchanged numbers are kept every 10 minutes, which is enough to tell "idle" from "no data".
-      if (same && s.t - p.t < MIN_GAP_MS * 10) return;
-    } catch {
-      // a torn line: append anyway
-    }
+  const prior = tailSnapshots(file);
+  const out: Snapshot = { t: s.t };
+  let news = false;
+  for (const [key, length] of [["five", FIVE_H], ["seven", SEVEN_D]] as const) {
+    const w = s[key];
+    if (!w || !sane(s.t, w, length)) continue;
+    const v = judge(freshPoints(pointsOf(prior, key), length).at(-1)?.w, w);
+    if (v === "stale") continue;
+    out[key] = w;
+    if (v === "news") news = true;
   }
+  if (!out.five && !out.seven) return;
+  const lastT = prior.at(-1)?.t;
+  if (!news && lastT !== undefined && s.t - lastT < MIN_GAP_MS * 10) return;
   fs.mkdirSync(LIMITS_DIR(), { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(s) + "\n");
+  fs.appendFileSync(file, JSON.stringify(out) + "\n");
 }
 
 export function readSnapshots(account: string, sinceMs = 0): Snapshot[] {
@@ -108,15 +164,19 @@ export function limitAccounts(): string[] {
   }
 }
 
-/** Pace and projection for one window from the snapshots taken in it. */
-export function projectWindow(points: Array<{ t: number; w: Window }>, length: number, now: number): WindowStatus | null {
+/**
+ * Pace and projection for one window from the snapshots taken in it. Stale readings are dropped first, so files
+ * written before `recordLimits` filtered them still show the right figure.
+ */
+export function projectWindow(raw: Array<{ t: number; w: Window }>, length: number, now: number): WindowStatus | null {
+  const points = freshPoints(raw, length);
   const last = points[points.length - 1];
   if (!last) return null;
   const { pct, resetsAt } = last.w;
   if (resetsAt <= now) return { pct, resetsAt, projected: pct, fullAt: null, expired: true };
   const start = resetsAt - length;
   // Recent pace when there is a long enough stretch of it (the last hour), else the average since the window began.
-  const same = points.filter((p) => p.w.resetsAt === resetsAt);
+  const same = points.filter((p) => Math.abs(p.w.resetsAt - resetsAt) <= SAME_WINDOW_MS);
   const recent = same.filter((p) => p.t >= now - 3600_000);
   let rate: number; // percent per ms
   const first = recent[0];
@@ -131,19 +191,20 @@ export function limitStatus(account: string, now = Date.now()): LimitStatus | nu
   const snaps = readSnapshots(account, now - SEVEN_D - 86400_000);
   const last = snaps[snaps.length - 1];
   if (!last) return null;
-  const five = snaps.filter((s) => s.five).map((s) => ({ t: s.t, w: s.five! }));
-  const seven = snaps.filter((s) => s.seven).map((s) => ({ t: s.t, w: s.seven! }));
-  return { account, updatedAt: last.t, five: projectWindow(five, FIVE_H, now), seven: projectWindow(seven, SEVEN_D, now) };
+  return {
+    account, updatedAt: last.t,
+    five: projectWindow(pointsOf(snaps, "five"), FIVE_H, now), seven: projectWindow(pointsOf(snaps, "seven"), SEVEN_D, now),
+  };
 }
 
 /** Highest 5-hour usage seen on each local day (the "peak" column of the day table). */
 export function dailyPeaks(account: string | undefined, sinceMs: number, dayKey: (ms: number) => string): Record<string, number> {
   const out: Record<string, number> = {};
   for (const a of account ? [account] : limitAccounts()) {
-    for (const s of readSnapshots(a, sinceMs)) {
-      if (!s.five) continue;
-      const k = dayKey(s.t);
-      out[k] = Math.max(out[k] ?? 0, s.five.pct);
+    // Stale readings dropped: an idle session's figure from a window that reset before midnight is not today's peak.
+    for (const p of freshPoints(pointsOf(readSnapshots(a, sinceMs), "five"), FIVE_H)) {
+      const k = dayKey(p.t);
+      out[k] = Math.max(out[k] ?? 0, p.w.pct);
     }
   }
   return out;
