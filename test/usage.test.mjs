@@ -207,6 +207,10 @@ describe("usage", () => {
   test("limits: an idle session of the same account never makes the meter go back", () => {
     const home = path.join(tmp, ".clamux");
     fs.mkdirSync(path.join(home, "saved"), { recursive: true });
+    // Readings are filed under the login of the Claude Code that sends them: its CLAUDE_CONFIG_DIR.
+    const twinDir = path.join(home, "accounts", "twin");
+    fs.mkdirSync(twinDir, { recursive: true });
+    fs.writeFileSync(path.join(home, "accounts.json"), JSON.stringify({ twin: { dir: twinDir } }));
     for (const n of ["twin-new", "twin-old"]) {
       fs.writeFileSync(path.join(home, "saved", `${n}.json`), JSON.stringify({ cwd: tmp, claudeArgs: [], notify: false, sessionId: null, transcriptPath: null, group: "twins", account: "twin", savedAt: Date.now() }));
     }
@@ -216,7 +220,7 @@ describe("usage", () => {
     const say = (name, five, seven, jitter = 0) => {
       const input = { session_id: `s-${name}`, model: { id: "claude-opus-5-5" },
         rate_limits: { five_hour: { used_percentage: five, resets_at: r5 + jitter }, seven_day: { used_percentage: seven, resets_at: r7 + jitter } } };
-      const r = run(["statusline"], { input: JSON.stringify(input), env: { CLAMUX_NAME: name } });
+      const r = run(["statusline"], { input: JSON.stringify(input), env: { CLAMUX_NAME: name, CLAUDE_CONFIG_DIR: twinDir } });
       assert.equal(r.status, 0, r.stderr);
       return r.stdout.replace(/\x1b\[[0-9;]*m/g, ""); // eslint-disable-line no-control-regex
     };
@@ -257,6 +261,93 @@ describe("usage", () => {
         fs.rmSync(path.join(home, "usage", "live", `${n}.json`), { force: true });
       }
       fs.rmSync(file, { force: true });
+      fs.rmSync(path.join(home, "accounts.json"), { force: true });
+      fs.rmSync(path.join(home, "accounts"), { recursive: true, force: true });
+    }
+  });
+
+  test("limits: one stray source with a later window never freezes the real readings", () => {
+    // What happened to default.jsonl: another account's readings (a weekly window that resets later, at 6%) filed in
+    // between the real ones, which kept rising. The stray window must not make the real readings stale.
+    const now = Date.now();
+    const R7 = now + 2 * 86400_000, STRAY = now + 6 * 86400_000;
+    const t0 = now - 3 * 3600_000;
+    const acct = "mix";
+    const file = path.join(tmp, ".clamux", "usage", "limits", `${acct}.jsonl`);
+    try {
+      let real = 60;
+      for (let i = 0; i < 90; i++) {
+        const t = t0 + i * 2 * 60_000;
+        // The stray source answers far more often than the real one.
+        if (i % 5 === 0) U.recordLimits(acct, { t, seven: { pct: real++, resetsAt: R7 } });
+        else U.recordLimits(acct, { t, seven: { pct: 6, resetsAt: STRAY + (i % 3) * 1000 } });
+      }
+      // A long quiet stretch of the real account: the stray window is believed for a while...
+      for (let i = 0; i < 10; i++) U.recordLimits(acct, { t: t0 + 180 * 60_000 + i * 3 * 60_000, seven: { pct: 6, resetsAt: STRAY } });
+      assert.equal(U.limitStatus(acct, now + 3600_000).seven.pct, 6);
+      // ...until the real one rises again: the stray window is dropped for good.
+      U.recordLimits(acct, { t: t0 + 215 * 60_000, seven: { pct: real, resetsAt: R7 } });
+      for (let i = 0; i < 20; i++) U.recordLimits(acct, { t: t0 + 216 * 60_000 + i * 2 * 60_000, seven: { pct: 6, resetsAt: STRAY } });
+      const st = U.limitStatus(acct, now + 3600_000);
+      assert.equal(st.seven.pct, real);
+      assert.equal(st.seven.resetsAt, R7);
+
+      // A real early reset (only the new window rises, idle sessions redraw the old figure) is followed.
+      fs.rmSync(file, { force: true });
+      const NEXT = now + 5 * 86400_000;
+      U.recordLimits(acct, { t: t0, seven: { pct: 50, resetsAt: R7 } });
+      for (let i = 1; i <= 12; i++) {
+        U.recordLimits(acct, { t: t0 + i * 2 * 60_000, seven: { pct: i, resetsAt: NEXT } });
+        U.recordLimits(acct, { t: t0 + i * 2 * 60_000 + 1000, seven: { pct: 50, resetsAt: R7 } });
+      }
+      const e = U.limitStatus(acct, t0 + 30 * 60_000);
+      assert.equal(e.seven.resetsAt, NEXT);
+      assert.equal(e.seven.pct, 12);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  test("status line: readings go to the login of the Claude Code that sends them, never a guessed one", () => {
+    const home = path.join(tmp, ".clamux");
+    const accounts = path.join(home, "accounts.json");
+    const otherDir = path.join(home, "accounts", "other");
+    fs.mkdirSync(otherDir, { recursive: true });
+    fs.writeFileSync(accounts, JSON.stringify({ other: { dir: otherDir } }));
+    fs.mkdirSync(path.join(home, "saved"), { recursive: true });
+    fs.writeFileSync(path.join(home, "saved", "plain.json"), JSON.stringify({ cwd: tmp, claudeArgs: [], notify: false, sessionId: null, transcriptPath: null, group: null, savedAt: Date.now() }));
+    const limits = (a) => path.join(home, "usage", "limits", `${a}.jsonl`);
+    const now = Math.floor(Date.now() / 1000);
+    const input = JSON.stringify({ session_id: "s-plain", rate_limits: { seven_day: { used_percentage: 33, resets_at: now + 86400 } } });
+    const before = fs.existsSync(limits("default")) ? fs.readFileSync(limits("default"), "utf8") : "";
+    try {
+      // A process on the "other" login that inherited the variables of a session on the default one.
+      let r = run(["statusline"], { input, env: { CLAMUX_NAME: "plain", CLAUDE_CONFIG_DIR: otherDir } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(fs.readFileSync(limits("other"), "utf8").trim().split("\n").length, 1);
+      assert.equal(fs.existsSync(limits("default")) ? fs.readFileSync(limits("default"), "utf8") : "", before);
+      assert.ok(!fs.existsSync(path.join(home, "usage", "live", "plain.json")), "the session's live file is not its to write");
+      // A session with no record and a config dir that is no account's: nothing is filed anywhere.
+      r = run(["statusline"], { input, env: { CLAMUX_NAME: "ghost", CLAUDE_CONFIG_DIR: path.join(tmp, "elsewhere") } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(fs.existsSync(limits("default")) ? fs.readFileSync(limits("default"), "utf8") : "", before);
+      assert.ok(!fs.existsSync(limits("ghost")));
+      // Inside a session on an account, the default login is still ~/.claude, not that account's directory.
+      r = run(["account", "ls"], { env: { CLAUDE_CONFIG_DIR: otherDir } });
+      assert.equal(r.status, 0, r.stderr);
+      const def = r.stdout.split("\n").find((l) => l.startsWith("(default)"));
+      assert.match(def, /\.claude\s*$/, r.stdout);
+      // And the default login's conversations (~/.claude/projects) are counted there.
+      r = run(["stats", "--json", "-A", "default"], { env: { CLAUDE_CONFIG_DIR: otherDir } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(JSON.parse(r.stdout).total.requests, 5);
+    } finally {
+      fs.rmSync(accounts, { force: true });
+      fs.rmSync(path.join(home, "accounts"), { recursive: true, force: true });
+      fs.rmSync(path.join(home, "saved", "plain.json"), { force: true });
+      fs.rmSync(path.join(home, "usage", "live", "plain.json"), { force: true });
+      fs.rmSync(path.join(home, "usage", "live", "ghost.json"), { force: true });
+      fs.rmSync(limits("other"), { force: true });
     }
   });
 

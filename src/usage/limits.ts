@@ -50,14 +50,73 @@ function atomicWrite(file: string, text: string): void {
  * anything within an hour is the same window.
  */
 const SAME_WINDOW_MS = 3600_000;
+const near = (a: number, b: number) => Math.abs(a - b) <= SAME_WINDOW_MS;
 
-type Verdict = "news" | "same" | "stale";
+/**
+ * A later window before the current one has reset is believed only once it holds: at least `CONFIRM_N` readings over
+ * `CONFIRM_MS` with no rise in the current window meanwhile. Otherwise a single stray source (another account's
+ * readings filed here) whose window resets later would make every real reading look stale and freeze the meter.
+ */
+const CONFIRM_N = 3;
+const CONFIRM_MS = 15 * 60_000;
 
-function judge(cur: Window | undefined, w: Window): Verdict {
-  if (!cur) return "news";
-  if (w.resetsAt > cur.resetsAt + SAME_WINDOW_MS) return "news"; // a later window
-  if (w.resetsAt < cur.resetsAt - SAME_WINDOW_MS) return "stale"; // an earlier one
-  return w.pct > cur.pct ? "news" : w.pct === cur.pct ? "same" : "stale";
+/** news: shown and worth writing; same: shown; pending: a later window not yet believed (kept, not shown); stale. */
+type Verdict = "news" | "same" | "pending" | "stale";
+
+/** Follows the readings of one window kind in the order taken and says what each one is. */
+class WindowTracker {
+  cur: Window | undefined;
+  /** The window left for a later one before it reset: if it still rises, the later one was a stray source. */
+  private prev: Window | undefined;
+  private cand: { w: Window; since: number; n: number } | undefined;
+  /** Windows found to come from a stray source: never believed again. */
+  private rejected: number[] = [];
+
+  feed(t: number, w: Window): Verdict {
+    const cur = this.cur;
+    if (!cur) return this.take(w, "news");
+    if (near(w.resetsAt, cur.resetsAt)) {
+      if (w.pct < cur.pct) return "stale";
+      if (w.pct === cur.pct) return "same";
+      this.cand = undefined; // the current window is alive
+      return this.take(w, "news");
+    }
+    if (w.resetsAt < cur.resetsAt) {
+      const prev = this.prev;
+      if (prev && near(w.resetsAt, prev.resetsAt) && w.pct > prev.pct && t < prev.resetsAt) {
+        // Usage went up in the window we left: the later one came from somewhere else.
+        this.rejected.push(cur.resetsAt);
+        this.prev = undefined;
+        this.cand = undefined;
+        return this.take(w, "news");
+      }
+      return "stale";
+    }
+    // A later window.
+    if (this.rejected.some((r) => near(r, w.resetsAt))) return "stale";
+    if (t >= cur.resetsAt) {
+      // The current window has reset: the next one is expected.
+      this.prev = undefined;
+      this.cand = undefined;
+      return this.take(w, "news");
+    }
+    const c = this.cand;
+    if (!c || !near(c.w.resetsAt, w.resetsAt)) {
+      this.cand = { w, since: t, n: 1 };
+      return "pending";
+    }
+    c.n++;
+    c.w = w;
+    if (c.n < CONFIRM_N || t - c.since < CONFIRM_MS) return "pending";
+    this.prev = cur;
+    this.cand = undefined;
+    return this.take(w, "news");
+  }
+
+  private take(w: Window, v: Verdict): Verdict {
+    this.cur = w;
+    return v;
+  }
 }
 
 /** A window cannot reset later than its length after a reading: anything else is garbage that would block the rest. */
@@ -66,14 +125,18 @@ const sane = (t: number, w: Window, length: number) =>
 
 /** The readings of one window kind (in the order taken) without the stale ones. */
 export function freshPoints(points: Array<{ t: number; w: Window }>, length: number): Array<{ t: number; w: Window }> {
-  let cur: Window | undefined;
+  return trackPoints(points, length).out;
+}
+
+function trackPoints(points: Array<{ t: number; w: Window }>, length: number) {
+  const tracker = new WindowTracker();
   const out: Array<{ t: number; w: Window }> = [];
   for (const p of points) {
-    if (!sane(p.t, p.w, length) || judge(cur, p.w) === "stale") continue;
-    cur = p.w;
-    out.push(p);
+    if (!sane(p.t, p.w, length)) continue;
+    const v = tracker.feed(p.t, p.w);
+    if (v === "news" || v === "same") out.push(p);
   }
-  return out;
+  return { tracker, out };
 }
 
 /** The snapshots in the last `bytes` of the file (enough to know the current windows without reading it all). */
@@ -112,8 +175,9 @@ const pointsOf = (snaps: Snapshot[], key: "five" | "seven") =>
   snaps.flatMap((s) => (s[key] ? [{ t: s.t, w: s[key] }] : []));
 
 /**
- * Adds a snapshot for the account. Stale windows in it are dropped (see `judge`); what is left is written when it
- * says something new, and otherwise every 10 minutes, which is enough to tell "idle" from "no data".
+ * Adds a snapshot for the account. Stale windows in it are dropped (see `WindowTracker`); what is left is written
+ * when it says something new, a later window not yet believed at most once a minute (it is confirmed from the file),
+ * and otherwise every 10 minutes, which is enough to tell "idle" from "no data".
  */
 export function recordLimits(account: string, s: Snapshot): void {
   if (!s.five && !s.seven) return;
@@ -121,17 +185,19 @@ export function recordLimits(account: string, s: Snapshot): void {
   const prior = tailSnapshots(file);
   const out: Snapshot = { t: s.t };
   let news = false;
+  let pending = false;
   for (const [key, length] of [["five", FIVE_H], ["seven", SEVEN_D]] as const) {
     const w = s[key];
     if (!w || !sane(s.t, w, length)) continue;
-    const v = judge(freshPoints(pointsOf(prior, key), length).at(-1)?.w, w);
+    const v = trackPoints(pointsOf(prior, key), length).tracker.feed(s.t, w);
     if (v === "stale") continue;
     out[key] = w;
     if (v === "news") news = true;
+    if (v === "pending") pending = true;
   }
   if (!out.five && !out.seven) return;
   const lastT = prior.at(-1)?.t;
-  if (!news && lastT !== undefined && s.t - lastT < MIN_GAP_MS * 10) return;
+  if (!news && lastT !== undefined && s.t - lastT < (pending ? MIN_GAP_MS : MIN_GAP_MS * 10)) return;
   fs.mkdirSync(LIMITS_DIR(), { recursive: true });
   fs.appendFileSync(file, JSON.stringify(out) + "\n");
 }
