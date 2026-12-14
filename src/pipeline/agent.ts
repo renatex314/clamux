@@ -1,8 +1,7 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { Clamux, Session } from "../client.js";
-import { readAccounts } from "../accounts.js";
+import { readAccounts, stateFile } from "../accounts.js";
 import { readStatus } from "../status.js";
 import type { AgentStage, Permissions, Pipeline } from "./defs.js";
 
@@ -16,8 +15,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The Claude Code config file that records trusted folders, for an account (or the default login). */
 function claudeJson(account: string | undefined): string {
-  const dir = account ? readAccounts()[account]?.dir : process.env.CLAUDE_CONFIG_DIR;
-  return dir ? path.join(dir, ".claude.json") : path.join(os.homedir(), ".claude.json");
+  const dir = account ? readAccounts()[account]?.dir : undefined;
+  return dir ? path.join(dir, ".claude.json") : stateFile(null);
 }
 
 /**
