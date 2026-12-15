@@ -6,7 +6,8 @@ import { parse as parseYaml } from "yaml";
 import { selfPath } from "../paths.js";
 import { fmtUsd } from "../usage/format.js";
 import {
-  findPipeline, isBroken, listPipelines, loadPipelineFile, projectPipelineDir, stageNames, userPipelineDir, type Pipeline,
+  findPipeline, isBroken, listPipelines, loadPipelineFile, projectPipelineDir, samePath, stageNames, userPipelineDir,
+  type Pipeline,
 } from "./defs.js";
 import { diffText } from "./git.js";
 import { Runner, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
@@ -19,8 +20,10 @@ export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of a
 
   clamux pipeline ls [--all]                 tasks (--all: finished ones too)
   clamux pipeline new <id> [-p <pipeline>] [--dir <project>] [--goal <text>] [--set <input>=<value>]...
-                                             queue a task; list inputs take --set more than once
-  clamux pipeline add <task.yaml>            queue a task from a file (id, pipeline, dir, inputs)
+                                             queue a task; list inputs take --set more than once; --dir defaults
+                                             to the pipeline's dir:, else this folder
+  clamux pipeline add <task.yaml>            queue a task from a file (id, pipeline, dir, inputs; dir defaults
+                                             to the pipeline's dir:, else the file's folder)
   clamux pipeline show <id>                  stages, checks, review, flags, cost and history
   clamux pipeline diff <id>                  the task's changes against its base
   clamux pipeline approve <id>               approve (at the end: merge into the base branch; nothing is pushed)
@@ -147,6 +150,35 @@ function buildInputs(p: Pipeline, sets: string[], extra: Record<string, string |
   return inputs;
 }
 
+/** Why a pipeline with a dir: can't run in another folder. */
+export const pinnedError = (p: Pipeline, project: string) =>
+  `pipeline "${p.name}" runs only in ${p.dir} (its dir:), not in ${project}; leave the folder out to use it`;
+
+/**
+ * The folder a task runs in and the pipeline it resolves to there: the folder given, else the pipeline's dir:,
+ * else `fallback`. A folder given that is not the pipeline's dir: is refused.
+ */
+export function resolveProject(name: string, given: string | undefined, fallback: string):
+  { ok: true; project: string; pipeline: Pipeline } | { ok: false; error: string } {
+  const look = (dir: string): { ok: true; pipeline: Pipeline } | { ok: false; error: string } => {
+    const p = findPipeline(dir, name);
+    if (!p) return { ok: false, error: `no pipeline "${name}" (clamux pipeline pipelines)` };
+    if (isBroken(p)) return { ok: false, error: `pipeline "${name}" has errors:\n  ${p.errors.join("\n  ")}` };
+    return { ok: true, pipeline: p };
+  };
+  const start = given ?? fallback;
+  const here = look(start);
+  if (!here.ok) return here;
+  const pin = here.pipeline.dir;
+  if (!pin || samePath(pin, start)) return { ok: true, project: start, pipeline: here.pipeline };
+  if (given !== undefined) return { ok: false, error: pinnedError(here.pipeline, given) };
+  // Looked up again from its own folder, where the runner will look for it (a project pipeline there may shadow it).
+  const there = look(pin);
+  if (!there.ok) return there;
+  if (there.pipeline.dir && !samePath(there.pipeline.dir, pin)) return { ok: false, error: pinnedError(there.pipeline, pin) };
+  return { ok: true, project: pin, pipeline: there.pipeline };
+}
+
 /** Checks a task's inputs against the pipeline and queues it. Shared with the dashboard. */
 export function queueTask(id: string, project: string, pipelineName: string, inputs: Task["inputs"]): { ok: true; task: Task } | { ok: false; error: string } {
   if (!validTaskId(id)) return { ok: false, error: "the id may only contain letters, digits, - and _ (max 24, starting with a letter or digit)" };
@@ -155,6 +187,7 @@ export function queueTask(id: string, project: string, pipelineName: string, inp
   const p = findPipeline(project, pipelineName);
   if (!p) return { ok: false, error: `no pipeline "${pipelineName}" (clamux pipeline pipelines)` };
   if (isBroken(p)) return { ok: false, error: `pipeline "${pipelineName}" has errors: ${p.errors.join("; ")}` };
+  if (p.dir && !samePath(p.dir, project)) return { ok: false, error: pinnedError(p, project) };
   for (const [k, d] of Object.entries(p.inputs)) {
     const v = inputs[k];
     if (d.required && (!v || (Array.isArray(v) && !v.length))) return { ok: false, error: `${p.name} needs "${k}"` };
@@ -181,6 +214,7 @@ function printPipelines(project: string): void {
     } else {
       console.log(`  ✓ ${pad(p.name, 14)}${stageNames(p)}${shadowed ? "  (shadowed by the one above)" : ""}`);
       if (p.description) console.log(`    ${" ".repeat(14)}${p.description}`);
+      if (p.dir) console.log(`    ${" ".repeat(14)}runs in ${p.dir}`);
     }
   }
 }
@@ -264,14 +298,13 @@ export async function runPipeline(argv: string[]): Promise<void> {
         },
       });
       const id = positionals[0] ?? die("usage: clamux pipeline new <id> [-p <pipeline>] [--goal <text>] [--set <input>=<value>]...");
-      const project = path.resolve(values.dir ?? ".");
       const name = values.pipeline ?? "code-change";
-      const p = findPipeline(project, name);
-      if (!p) die(`no pipeline "${name}" (clamux pipeline pipelines)`);
-      if (isBroken(p)) die(`pipeline "${name}" has errors:\n  ${p.errors.join("\n  ")}`);
+      const where = resolveProject(name, values.dir === undefined ? undefined : path.resolve(values.dir), path.resolve("."));
+      if (!where.ok) die(where.error);
+      const { project, pipeline: p } = where;
       const r = queueTask(id, project, name, buildInputs(p, values.set ?? [], { goal: values.goal }));
       if (!r.ok) die(r.error);
-      console.log(`queued ${id} (${name}: ${stageNames(p)})${readRunner() ? "" : " · the runner is off: clamux pipeline start"}`);
+      console.log(`queued ${id} (${name}: ${stageNames(p)})${p.dir ? ` in ${project}` : ""}${readRunner() ? "" : " · the runner is off: clamux pipeline start"}`);
       return;
     }
     case "add": {
@@ -279,11 +312,15 @@ export async function runPipeline(argv: string[]): Promise<void> {
       const raw = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
       if (!raw || typeof raw !== "object") die("the task file must be a mapping (id, pipeline, dir, inputs)");
       const id = String(raw.id ?? path.basename(file).replace(/\.ya?ml$/, ""));
-      const project = path.resolve(path.dirname(file), String(raw.dir ?? raw.project ?? "."));
+      const given = raw.dir ?? raw.project;
+      const name = String(raw.pipeline ?? "code-change");
+      const where = resolveProject(name, given === undefined || given === null ? undefined : path.resolve(path.dirname(file), String(given)), path.resolve(path.dirname(file)));
+      if (!where.ok) die(where.error);
+      const project = where.project;
       const inputs: Task["inputs"] = {};
-      const given = (raw.inputs && typeof raw.inputs === "object" ? raw.inputs : {}) as Record<string, unknown>;
-      for (const [k, v] of Object.entries(given)) inputs[k] = Array.isArray(v) ? v.map(String) : String(v);
-      const r = queueTask(id, project, String(raw.pipeline ?? "code-change"), inputs);
+      const fields = (raw.inputs && typeof raw.inputs === "object" ? raw.inputs : {}) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(fields)) inputs[k] = Array.isArray(v) ? v.map(String) : String(v);
+      const r = queueTask(id, project, name, inputs);
       if (!r.ok) die(r.error);
       return void console.log(`queued ${id}`);
     }

@@ -184,4 +184,40 @@ describe("clamux pipeline", () => {
     assert.match(list, /✓ t +implement → checks → review → approve/);
     assert.match(list, /✓ code-change/);
   });
+
+  test("a pipeline with dir: puts its tasks in that folder and refuses another", async () => {
+    const userDir = path.join(tmp, ".clamux/pipelines");
+    fs.mkdirSync(userDir, { recursive: true });
+    const pinned = (dir) => `name: pinned\ndir: ${JSON.stringify(dir)}\ninputs:\n  goal: text\nstages:\n  - id: approve\n    type: human\n`;
+    try {
+      // ~ is the home folder; a folder that does not exist, or a relative one, is an error.
+      const missing = path.join(tmp, "nope.yaml");
+      fs.writeFileSync(missing, pinned("~/no-such-folder"));
+      assert.match(await clamuxFails("pipeline", "check", missing), /dir "~\/no-such-folder" is not an existing folder/);
+      fs.writeFileSync(missing, pinned("relative/folder"));
+      assert.match(await clamuxFails("pipeline", "check", missing), /must be an absolute path/);
+      fs.writeFileSync(missing, pinned(`~/${path.basename(proj)}`));
+      assert.match(await clamux("pipeline", "check", missing), /✓ pinned/);
+
+      // A user pipeline pinned to proj, used from the home folder (the cwd of these commands).
+      fs.writeFileSync(path.join(userDir, "pinned.yaml"), pinned(`~/${path.basename(proj)}`));
+      assert.match(await clamux("pipeline", "pipelines"), new RegExp(`runs in ${proj.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}`));
+      await clamux("pipeline", "new", "d1", "-p", "pinned", "--goal", "x");
+      assert.equal(task("d1").project, proj);
+      // The same folder given explicitly is fine; another one is refused, from new, add and a file's dir.
+      await clamux("pipeline", "new", "d2", "-p", "pinned", "--dir", proj);
+      assert.equal(task("d2").project, proj);
+      assert.match(await clamuxFails("pipeline", "new", "d3", "-p", "pinned", "--dir", tmp), /runs only in .*\(its dir:\)/);
+      const file = path.join(tmp, "d3.yaml");
+      fs.writeFileSync(file, "pipeline: pinned\n");
+      await clamux("pipeline", "add", file);
+      assert.equal(task("d3").project, proj);
+      fs.writeFileSync(path.join(tmp, "d4.yaml"), "pipeline: pinned\ndir: .\n");
+      assert.match(await clamuxFails("pipeline", "add", path.join(tmp, "d4.yaml")), /runs only in/);
+      assert.equal(fs.existsSync(path.join(tmp, ".clamux/pipeline/tasks/d4.json")), false);
+    } finally {
+      for (const id of ["d1", "d2", "d3"]) await clamux("pipeline", "rm", id).catch(() => {});
+      fs.rmSync(path.join(userDir, "pinned.yaml"), { force: true });
+    }
+  });
 });

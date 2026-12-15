@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml, YAMLParseError } from "yaml";
 import { HOME_DIR } from "../paths.js";
@@ -80,6 +81,11 @@ export interface Pipeline {
   inputs: Record<string, InputDef>;
   /** worktree: each task gets its own branch and worktree, merged when you approve. dir: work in the project folder. */
   workspace: "worktree" | "dir";
+  /**
+   * The project folder every task of this pipeline runs in (absolute, ~ expanded). Set it when the pipeline only
+   * works there (its .mcp.json, its CLAUDE.md): tasks queued without a folder get it, and another folder is refused.
+   */
+  dir?: string;
   /** Branch tasks start from and merge into (default: the project's current branch). */
   base?: string;
   account?: string;
@@ -103,6 +109,15 @@ export interface Broken {
 /** Outcomes that move a task on to the next stage. */
 export const SUCCESS = new Set(["done", "pass", "ok", "approve", "approved", "success"]);
 export const isSuccess = (outcome: string) => SUCCESS.has(outcome.toLowerCase());
+
+/** Expands a leading ~ (alone, or followed by / or \\) to the home folder. */
+export const expandHome = (p: string): string => p.replace(/^~(?=$|[\\/])/, os.homedir());
+
+/** Whether two folders are the same (case-insensitive on Windows, where the file system is). */
+export function samePath(a: string, b: string): boolean {
+  const x = path.resolve(a), y = path.resolve(b);
+  return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
 
 export const userPipelineDir = () => path.join(HOME_DIR, "pipelines");
 export const projectPipelineDir = (project: string) => path.join(project, ".clamux", "pipelines");
@@ -225,6 +240,15 @@ export function parsePipeline(text: string, source: string, scope: Pipeline["sco
 
   const workspace = raw.workspace ?? "worktree";
   if (workspace !== "worktree" && workspace !== "dir") errors.push('workspace must be "worktree" or "dir"');
+  let dir: string | undefined;
+  if (raw.dir !== undefined && raw.dir !== null) {
+    const given = typeof raw.dir === "string" ? raw.dir.trim() : "";
+    const full = given ? expandHome(given) : "";
+    if (!given) errors.push("dir must be the path of a folder (absolute, or starting with ~)");
+    else if (!path.isAbsolute(full)) errors.push(`dir "${given}" must be an absolute path (or start with ~)`);
+    else if (!fs.statSync(full, { throwIfNoEntry: false })?.isDirectory()) errors.push(`dir "${given}" is not an existing folder`);
+    else dir = path.resolve(full);
+  }
   const maxDenials = raw.maxDenials ?? 3;
   if (typeof maxDenials !== "number" || maxDenials < 0) errors.push("maxDenials must be a number");
   const pauseAt = raw.pauseAt ?? 90;
@@ -252,7 +276,7 @@ export function parsePipeline(text: string, source: string, scope: Pipeline["sco
 
   if (errors.length) return { name, source, scope, errors };
   return {
-    name, source, scope, inputs, workspace: workspace as Pipeline["workspace"],
+    name, source, scope, inputs, workspace: workspace as Pipeline["workspace"], dir,
     description: typeof raw.description === "string" ? raw.description.trim() : "",
     base: typeof raw.base === "string" ? raw.base : undefined,
     account: typeof raw.account === "string" ? raw.account : undefined,
