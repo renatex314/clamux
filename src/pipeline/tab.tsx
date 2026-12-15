@@ -6,7 +6,7 @@ import TextInput from "ink-text-input";
 import { capturePane, liveSessions } from "../sessions.js";
 import { fmtUsd } from "../usage/format.js";
 import { LOGO, LOGO_HEIGHT, LOGO_WIDTH } from "../logo.js";
-import { findPipeline, isBroken, listPipelines, stageNames, type Broken, type Pipeline } from "./defs.js";
+import { expandHome, findPipeline, isBroken, listPipelines, samePath, stageNames, type Broken, type Pipeline } from "./defs.js";
 import { diffText } from "./git.js";
 import { approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
 import { queueTask, startRunner, stopRunner, taskDetails, taskState } from "./cli.js";
@@ -107,12 +107,25 @@ export function PipelineTab({
   };
   const validFor = (project: string) => pipelinesFor(project).filter((p): p is Pipeline => !isBroken(p));
 
+  /**
+   * The form with pipeline `i` of `project`'s list chosen. A pipeline with a dir: runs only there, so the project
+   * field becomes that folder, and the choice is found again in that folder's list (which may differ).
+   */
+  const choosePipeline = (s: Extract<Sub, { kind: "new" }>, project: string, i: number): Extract<Sub, { kind: "new" }> => {
+    const p = validFor(project)[i];
+    if (p?.dir && !samePath(p.dir, project)) {
+      const j = validFor(p.dir).findIndex((x) => x.name === p.name);
+      if (j >= 0) return { ...s, project: p.dir, pipeline: j, values: { ...s.values, project: p.dir } };
+    }
+    return { ...s, pipeline: i };
+  };
+
   const openNew = () => {
     const project = sel?.project ?? process.cwd();
     const ps = validFor(project);
     const i = Math.max(0, ps.findIndex((p) => p.name === (sel?.pipeline ?? "code-change")));
     setInput("");
-    setSub({ kind: "new", project, pipeline: i, field: 2, values: { project } });
+    setSub(choosePipeline({ kind: "new", project, pipeline: i, field: 2, values: { project } }, project, i));
   };
 
   // The fields of the new-task form: project, pipeline, id, then the pipeline's inputs.
@@ -127,7 +140,7 @@ export function PipelineTab({
   };
 
   const submitNew = (s: Extract<Sub, { kind: "new" }>) => {
-    const project = path.resolve((s.values.project ?? s.project).replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
+    const project = path.resolve(expandHome(s.values.project ?? s.project));
     const p = validFor(project)[s.pipeline];
     if (!p) return say("no valid pipeline for that project");
     const inputs: Task["inputs"] = {};
@@ -157,8 +170,9 @@ export function PipelineTab({
       if (key.upArrow) return move(-1);
       if (key.downArrow || key.tab) return move(1);
       if (f.type === "choice") {
-        const n = validFor(sub.values.project ?? sub.project).length;
-        if (key.leftArrow || key.rightArrow) return setSub({ ...sub, pipeline: (sub.pipeline + (key.leftArrow ? n - 1 : 1)) % Math.max(1, n) });
+        const project = sub.values.project ?? sub.project;
+        const n = validFor(project).length;
+        if (key.leftArrow || key.rightArrow) return setSub(choosePipeline(sub, project, (sub.pipeline + (key.leftArrow ? n - 1 : 1)) % Math.max(1, n)));
         if (key.return) return move(1);
       }
       return; // text fields: the TextInput has the keys
@@ -291,6 +305,7 @@ export function PipelineTab({
               <Text> </Text>
               <Text wrap="truncate-end">inputs     {Object.entries(cur.inputs).map(([k, d]) => `${k} ${d.type}${d.required ? "*" : ""}`).join(" · ") || "none"}</Text>
               <Text wrap="truncate-end">workspace  {cur.workspace === "worktree" ? `worktree and branch pipeline/<task> from ${cur.base ?? "the current branch"}` : "the project folder"}</Text>
+              {cur.dir ? <Text wrap="truncate-end">dir        {cur.dir} (tasks run only there)</Text> : null}
               <Text wrap="truncate-end">stages     {stageNames(cur)}</Text>
               <Text> </Text>
               {cur.stages.map((s) => (
