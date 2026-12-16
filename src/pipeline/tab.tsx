@@ -8,7 +8,7 @@ import { fmtUsd } from "../usage/format.js";
 import { LOGO, LOGO_HEIGHT, LOGO_WIDTH } from "../logo.js";
 import { expandHome, findPipeline, isBroken, listPipelines, samePath, stageNames, type Broken, type Pipeline } from "./defs.js";
 import { diffText } from "./git.js";
-import { approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
+import { answerTask, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
 import { queueTask, startRunner, stopRunner, taskAccounts, taskDetails, taskState } from "./cli.js";
 import { FINISHED, listTasks, readRunner, type Task } from "./tasks.js";
 
@@ -17,12 +17,13 @@ type Sub =
   | { kind: "detail"; top: number }
   | { kind: "diff"; lines: string[]; top: number; file: number }
   | { kind: "reject"; discard: boolean }
+  | { kind: "answer" }
   | { kind: "confirm-rm" }
   | { kind: "pipelines"; sel: number }
   | { kind: "new"; project: string; pipeline: number; field: number; values: Record<string, string>; accounts: string[] };
 
 const GLYPH: Record<Task["status"], [string, string]> = {
-  queued: ["○", "gray"], running: ["◐", "yellow"], awaiting: ["◆", "magenta"], "needs-you": ["!", "red"],
+  queued: ["○", "gray"], running: ["◐", "yellow"], awaiting: ["◆", "magenta"], asking: ["?", "cyan"], "needs-you": ["!", "red"],
   merged: ["✓", "green"], done: ["✓", "green"], rejected: ["✗", "gray"],
 };
 const DAY = 86400_000;
@@ -40,7 +41,7 @@ function visibleTasks(): Task[] {
 function ordered(tasks: Task[]): Array<{ project: string; tasks: Task[] }> {
   const by = new Map<string, Task[]>();
   for (const t of tasks) by.set(t.project, [...(by.get(t.project) ?? []), t]);
-  const rank = (t: Task) => ["awaiting", "needs-you", "running", "queued"].indexOf(t.status) + 1 || 9;
+  const rank = (t: Task) => ["asking", "awaiting", "needs-you", "running", "queued"].indexOf(t.status) + 1 || 9;
   return [...by.entries()].map(([project, ts]) => ({ project, tasks: ts.sort((a, b) => rank(a) - rank(b) || a.createdAt - b.createdAt) }));
 }
 
@@ -56,6 +57,8 @@ function lineColor(l: string): string | undefined {
 function detailColor(l: string): { color?: string; dim?: boolean; bold?: boolean } {
   if (/^\s*⚑|^flag/.test(l)) return { color: "yellow" };
   if (/✗/.test(l) && !/^stages/.test(l)) return { color: "red" };
+  if (/^questions for you/.test(l)) return { color: "cyan", bold: true };
+  if (/^\s{2}→ clamux pipeline answer/.test(l)) return { color: "cyan" };
   if (/^(history|feedback for|why it stopped|\w[\w-]* \(round \d+\) →)/.test(l)) return { bold: true };
   if (/^(pipeline|stages|branch|cost)\s/.test(l)) return {};
   if (/^\s{2}\d\d:\d\d /.test(l)) return { dim: true };
@@ -83,7 +86,7 @@ export function PipelineTab({
   const [working, setWorking] = useState(false);
   const setSub = (s: Sub) => {
     setSubState(s);
-    onBusy(s.kind === "reject" || s.kind === "new" || s.kind === "confirm-rm");
+    onBusy(s.kind === "reject" || s.kind === "answer" || s.kind === "new" || s.kind === "confirm-rm");
   };
   useEffect(() => {
     const t = setInterval(() => { setTasks(visibleTasks()); setRunner(readRunner()); }, 1000);
@@ -196,6 +199,10 @@ export function PipelineTab({
       if (key.tab) return setSub({ ...sub, discard: !sub.discard });
       return;
     }
+    if (sub.kind === "answer") {
+      if (key.escape) { setSub({ kind: "list" }); return say("cancelled"); }
+      return;
+    }
     if (sub.kind === "confirm-rm") {
       if (ch === "y" && sel) act(removeTaskAll(sel.id));
       return setSub({ kind: "list" });
@@ -243,9 +250,14 @@ export function PipelineTab({
     if (!sel) return;
     if (ch === "a") return act(approveTask(sel.id));
     if (ch === "r") {
-      if (sel.status !== "awaiting" && sel.status !== "needs-you") return say(`'${sel.id}' is ${sel.status}; only a task waiting for you can be rejected`);
+      if (sel.status !== "awaiting" && sel.status !== "needs-you" && sel.status !== "asking") return say(`'${sel.id}' is ${sel.status}; only a task waiting for you can be rejected`);
       setInput("");
       return setSub({ kind: "reject", discard: false });
+    }
+    if (ch === "A") {
+      if (sel.status !== "asking") return say(`'${sel.id}' is ${sel.status}; only a task that asks you (?) can be answered`);
+      setInput("");
+      return setSub({ kind: "answer" });
     }
     if (ch === "R") return act(retryTask(sel.id));
     if (ch === "x") return setSub({ kind: "confirm-rm" });
@@ -271,11 +283,12 @@ export function PipelineTab({
     switch (sub.kind) {
       case "new": return "↑↓/Tab field  ←→ pipeline/account  type to edit  ⏎ next (on the last field: queue it)  esc cancel";
       case "reject": return "type your note  Tab requeue/discard  ⏎ send  esc cancel";
+      case "answer": return "type your answer (e.g. 1: a  2: b)  ⏎ send  esc cancel";
       case "confirm-rm": return `delete ${sel?.id ?? "?"}, its sessions, branch and worktree? y yes, any other key no`;
       case "diff": return "↑↓ j/k scroll  space/PgDn page  [ ] previous/next file  esc back";
       case "pipelines": return "↑↓ choose  esc back  ·  edit the YAML files, then: clamux pipeline check  ·  clamux pipeline init <template> to start one";
-      case "detail": return "↑↓ scroll  a approve  r reject  R retry  t attach  d diff  ⏎/esc back";
-      default: return "↑↓ move  ⏎ details  a approve  r reject  R retry  t attach  d diff  n new task  P pipelines  p runner on/off  x delete  ⇥ tabs  q quit";
+      case "detail": return "↑↓ scroll  a approve  A answer  r reject  R retry  t attach  d diff  ⏎/esc back";
+      default: return "↑↓ move  ⏎ details  a approve  A answer  r reject  R retry  t attach  d diff  n new task  P pipelines  p runner on/off  x delete  ⇥ tabs  q quit";
     }
   })();
 
@@ -404,7 +417,7 @@ export function PipelineTab({
       for (const t of g.tasks) {
         const on = t.id === sel?.id;
         const [glyph, color] = GLYPH[t.status];
-        const state = t.status === "awaiting" ? (findPipeline(t.project, t.pipeline) as Pipeline | null)?.stages?.[t.stage]?.id ?? "approve" : taskState(t);
+        const state = t.status === "awaiting" || t.status === "asking" ? (findPipeline(t.project, t.pipeline) as Pipeline | null)?.stages?.[t.stage]?.id ?? "approve" : taskState(t);
         rows.push(
           <Text key={t.id} inverse={on} wrap="truncate-end" dimColor={FINISHED.includes(t.status)}>
             {on ? "›" : " "} <Text color={color}>{glyph}</Text> {padR(state, 10)} {padR(t.id, 18)}{padR(t.pipeline, 13)}{t.cost ? fmtUsd(t.cost) : "   ·"}{t.flags.length ? <Text color="yellow"> ⚑</Text> : null}
@@ -413,7 +426,7 @@ export function PipelineTab({
       }
     }
     rows.push(<Text key="sp"> </Text>);
-    rows.push(<Text key="lg" dimColor wrap="truncate-end">○ queued ◐ running ◆ waiting for you ! stopped ⚑ flag</Text>);
+    rows.push(<Text key="lg" dimColor wrap="truncate-end">○ queued ◐ running ? asks you ◆ waiting for you ! stopped ⚑ flag</Text>);
     body = (
       <Box width={width} height={bodyH} overflow="hidden">
         {!full && (
@@ -422,7 +435,16 @@ export function PipelineTab({
           </Box>
         )}
         <Box flexDirection="column" flexGrow={1} borderStyle="round" borderColor="gray" paddingX={1} overflow="hidden">
-          {sub.kind === "reject" && sel ? (
+          {sub.kind === "answer" && sel ? (
+            <>
+              <Text bold color="cyan">answer {sel.id}</Text>
+              <Text dimColor wrap="truncate-end">the same stage goes on with your answer, in its session if it still runs</Text>
+              <Text> </Text>
+              {(sel.message ?? "").split("\n").slice(0, Math.max(1, bodyH - 9)).map((l, i) => <Text key={i} wrap="truncate-end">{l || " "}</Text>)}
+              <Text> </Text>
+              <Box><Text>answer › </Text><TextInput value={input} onChange={setInput} onSubmit={(v) => { if (!v.trim()) return; setSub({ kind: "list" }); act(answerTask(sel.id, v)); }} /></Box>
+            </>
+          ) : sub.kind === "reject" && sel ? (
             <>
               <Text bold color="red">reject {sel.id}</Text>
               <Text dimColor wrap="truncate-end">{sub.discard ? "discard: delete its branch and worktree; the task ends as rejected" : "requeue: your note goes to the agent, on the same branch"}</Text>

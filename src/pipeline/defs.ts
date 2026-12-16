@@ -34,6 +34,8 @@ interface StageBase {
   /** What the stage shows as while the task is in it (default: the id). */
   label: string;
   goto: Goto[];
+  /** Outcomes that mean "the agent asked you something" (agent and parallel stages); unset: the pipeline's. */
+  questions?: string[];
 }
 
 export interface AgentStage extends StageBase {
@@ -95,6 +97,11 @@ export interface Pipeline {
   maxDenials: number;
   /** Pause new agent stages while the 5-hour limit is projected over this percent (default 90; 0 turns it off). */
   pauseAt: number;
+  /**
+   * Outcomes that mean "the agent asked you something" (default question, pergunta): the task waits for
+   * `clamux pipeline answer`, then the same stage runs again with your answer. A stage's questions: replaces it.
+   */
+  questions: string[];
   stages: Stage[];
 }
 
@@ -109,6 +116,16 @@ export interface Broken {
 /** Outcomes that move a task on to the next stage. */
 export const SUCCESS = new Set(["done", "pass", "ok", "approve", "approved", "success"]);
 export const isSuccess = (outcome: string) => SUCCESS.has(outcome.toLowerCase());
+
+/** The default questions: outcomes. */
+export const QUESTIONS = ["question", "pergunta"];
+
+/** The outcomes that mean a stage's agent asked you something. */
+export const stageQuestions = (p: Pipeline, s: Stage): string[] => s.questions ?? p.questions;
+
+/** Whether an outcome of a stage is a question for you. */
+export const isQuestion = (p: Pipeline, s: Stage, outcome: string | undefined): boolean =>
+  !!outcome && stageQuestions(p, s).some((q) => q.toLowerCase() === outcome.toLowerCase());
 
 /** Expands a leading ~ (alone, or followed by / or \\) to the home folder. */
 export const expandHome = (p: string): string => p.replace(/^~(?=$|[\\/])/, os.homedir());
@@ -157,6 +174,15 @@ function parseGoto(v: unknown, where: string, errors: string[]): Goto[] {
   return out;
 }
 
+/** A questions: list: outcomes (strings), none of them a success outcome. */
+function parseQuestions(v: unknown, where: string, errors: string[]): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  const list = typeof v === "string" ? [v] : Array.isArray(v) && v.every((x) => typeof x === "string" && x.trim()) ? (v as string[]) : null;
+  if (!list) { errors.push(`${where}: questions is a list of outcomes, e.g. [question, pergunta]`); return undefined; }
+  for (const q of list) if (isSuccess(q)) errors.push(`${where}: questions: "${q}" is a success outcome (it moves the task on)`);
+  return list.map((q) => q.trim());
+}
+
 function parsePermissions(v: unknown, where: string, errors: string[]): Permissions {
   if (v === undefined || v === null) return {};
   if (!isObj(v)) { errors.push(`${where}: permissions is { mode, allow, deny }`); return {}; }
@@ -178,12 +204,15 @@ function parseStage(s: unknown, i: number, errors: string[], nested = false): St
   if (nested && type !== "agent") { errors.push(`${where}: a parallel stage can only hold agent stages`); return null; }
   const label = typeof s.label === "string" ? s.label : id;
   const goto = parseGoto(s.goto, where, errors);
+  const questions = parseQuestions(s.questions, where, errors);
+  if (questions && (type === "run" || type === "human")) errors.push(`${where}: questions: only agent and parallel stages ask`);
+  if (questions && nested) errors.push(`${where}: questions: belongs on the parallel stage, not inside it`);
   if (type === "agent") {
     if (typeof s.prompt !== "string" || !s.prompt.trim()) errors.push(`${where}: an agent stage needs a prompt`);
     const timeout = minutes(s.timeout, 60);
     if (timeout === null) errors.push(`${where}: timeout is minutes, or e.g. "45m" / "2h"`);
     return {
-      id, label, goto, type, prompt: typeof s.prompt === "string" ? s.prompt : "",
+      id, label, goto, ...(questions ? { questions } : {}), type, prompt: typeof s.prompt === "string" ? s.prompt : "",
       model: typeof s.model === "string" ? s.model : undefined,
       readOnly: s.readOnly === true || s["read-only"] === true,
       outcome: typeof s.outcome === "string" ? s.outcome : "status",
@@ -203,7 +232,7 @@ function parseStage(s: unknown, i: number, errors: string[], nested = false): St
   if (!Array.isArray(s.stages) || s.stages.length < 2) { errors.push(`${where}: a parallel stage needs "stages" with at least two agent stages`); return null; }
   const inner = s.stages.map((x, j) => parseStage(x, j, errors, true)).filter((x): x is AgentStage => !!x);
   for (const x of inner) if (x.goto.length) errors.push(`stage "${x.id}": goto belongs on the parallel stage "${id}", not inside it`);
-  return { id, label, goto, type: "parallel", stages: inner };
+  return { id, label, goto, ...(questions ? { questions } : {}), type: "parallel", stages: inner };
 }
 
 /** Parses and checks a pipeline. Returns every problem, not just the first. */
@@ -253,6 +282,7 @@ export function parsePipeline(text: string, source: string, scope: Pipeline["sco
   if (typeof maxDenials !== "number" || maxDenials < 0) errors.push("maxDenials must be a number");
   const pauseAt = raw.pauseAt ?? 90;
   if (typeof pauseAt !== "number" || pauseAt < 0 || pauseAt > 100) errors.push("pauseAt is a percent (0 turns the pause off)");
+  const questions = parseQuestions(raw.questions, "pipeline", errors) ?? QUESTIONS;
 
   if (!Array.isArray(raw.stages) || !raw.stages.length) errors.push("stages: a pipeline needs at least one stage");
   const stages = (Array.isArray(raw.stages) ? raw.stages : []).map((s, i) => parseStage(s, i, errors)).filter((s): s is Stage => !!s);
@@ -264,6 +294,12 @@ export function parsePipeline(text: string, source: string, scope: Pipeline["sco
   const top = new Set(stages.map((s) => s.id));
   for (const s of stages) {
     for (const g of s.goto) if (!top.has(g.to)) errors.push(`stage "${s.id}": goto "${g.to}" is not a stage of this pipeline`);
+    // A question waits for your answer, so a goto on the same outcome would never be taken.
+    if (s.type !== "agent" && s.type !== "parallel") continue;
+    const qs = (s.questions ?? questions).map((q) => q.toLowerCase());
+    for (const g of s.goto) {
+      if (qs.includes(g.on.toLowerCase())) errors.push(`stage "${s.id}": goto on "${g.on}", which is in questions: (a question waits for your answer); remove one of them`);
+    }
   }
   // A prompt may only use inputs and the variables the runner fills in.
   const known = new Set([...Object.keys(inputs), ...PROMPT_VARS]);
@@ -282,7 +318,7 @@ export function parsePipeline(text: string, source: string, scope: Pipeline["sco
     account: typeof raw.account === "string" ? raw.account : undefined,
     model: typeof raw.model === "string" ? raw.model : undefined,
     permissions: parsePermissions(raw.permissions, "pipeline", errors),
-    maxDenials: maxDenials as number, pauseAt: pauseAt as number, stages,
+    maxDenials: maxDenials as number, pauseAt: pauseAt as number, questions, stages,
   };
 }
 
