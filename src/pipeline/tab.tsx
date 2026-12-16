@@ -9,7 +9,7 @@ import { LOGO, LOGO_HEIGHT, LOGO_WIDTH } from "../logo.js";
 import { expandHome, findPipeline, isBroken, listPipelines, samePath, stageNames, type Broken, type Pipeline } from "./defs.js";
 import { diffText } from "./git.js";
 import { approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
-import { queueTask, startRunner, stopRunner, taskDetails, taskState } from "./cli.js";
+import { queueTask, startRunner, stopRunner, taskAccounts, taskDetails, taskState } from "./cli.js";
 import { FINISHED, listTasks, readRunner, type Task } from "./tasks.js";
 
 type Sub =
@@ -19,7 +19,7 @@ type Sub =
   | { kind: "reject"; discard: boolean }
   | { kind: "confirm-rm" }
   | { kind: "pipelines"; sel: number }
-  | { kind: "new"; project: string; pipeline: number; field: number; values: Record<string, string> };
+  | { kind: "new"; project: string; pipeline: number; field: number; values: Record<string, string>; accounts: string[] };
 
 const GLYPH: Record<Task["status"], [string, string]> = {
   queued: ["○", "gray"], running: ["◐", "yellow"], awaiting: ["◆", "magenta"], "needs-you": ["!", "red"],
@@ -109,15 +109,17 @@ export function PipelineTab({
 
   /**
    * The form with pipeline `i` of `project`'s list chosen. A pipeline with a dir: runs only there, so the project
-   * field becomes that folder, and the choice is found again in that folder's list (which may differ).
+   * field becomes that folder, and the choice is found again in that folder's list (which may differ). The account
+   * field starts at the pipeline's account:.
    */
   const choosePipeline = (s: Extract<Sub, { kind: "new" }>, project: string, i: number): Extract<Sub, { kind: "new" }> => {
     const p = validFor(project)[i];
+    const account = p?.account || "default";
     if (p?.dir && !samePath(p.dir, project)) {
       const j = validFor(p.dir).findIndex((x) => x.name === p.name);
-      if (j >= 0) return { ...s, project: p.dir, pipeline: j, values: { ...s.values, project: p.dir } };
+      if (j >= 0) return { ...s, project: p.dir, pipeline: j, values: { ...s.values, project: p.dir, account } };
     }
-    return { ...s, pipeline: i };
+    return { ...s, pipeline: i, values: { ...s.values, account } };
   };
 
   const openNew = () => {
@@ -125,15 +127,16 @@ export function PipelineTab({
     const ps = validFor(project);
     const i = Math.max(0, ps.findIndex((p) => p.name === (sel?.pipeline ?? "code-change")));
     setInput("");
-    setSub(choosePipeline({ kind: "new", project, pipeline: i, field: 2, values: { project } }, project, i));
+    setSub(choosePipeline({ kind: "new", project, pipeline: i, field: 3, values: { project }, accounts: taskAccounts() }, project, i));
   };
 
-  // The fields of the new-task form: project, pipeline, id, then the pipeline's inputs.
+  // The fields of the new-task form: project, pipeline, account, id, then the pipeline's inputs.
   const formFields = (s: Extract<Sub, { kind: "new" }>) => {
     const p = validFor(s.values.project ?? s.project)[s.pipeline];
     return [
       { key: "project", label: "project", type: "text" as const, hint: "folder of the project (a git repository)" },
       { key: "pipeline", label: "pipeline", type: "choice" as const, hint: "←→ to switch" },
+      { key: "account", label: "account", type: "choice" as const, hint: "←→ to switch: the account its sessions run under (from the pipeline's account:)" },
       { key: "id", label: "id", type: "text" as const, hint: "letters, digits, - and _" },
       ...Object.entries(p?.inputs ?? {}).map(([k, d]) => ({ key: k, label: d.label, type: d.type, hint: d.type === "list" ? `${d.hint ? d.hint + "; " : ""}separate items with ;` : d.hint, required: d.required })),
     ];
@@ -149,11 +152,11 @@ export function PipelineTab({
       if (!v) continue;
       inputs[k] = d.type === "list" ? v.split(";").map((x) => x.trim()).filter(Boolean) : v;
     }
-    const r = queueTask((s.values.id ?? "").trim(), project, p.name, inputs);
+    const r = queueTask((s.values.id ?? "").trim(), project, p.name, inputs, s.values.account);
     if (!r.ok) return say(r.error);
     setSelId(r.task.id);
     setSub({ kind: "list" });
-    say(`queued ${r.task.id} (${p.name})${readRunner() ? "" : " · the runner is off: p starts it"}`);
+    say(`queued ${r.task.id} (${p.name}${r.task.account !== "default" ? ` · account ${r.task.account}` : ""})${readRunner() ? "" : " · the runner is off: p starts it"}`);
   };
 
   useInput((ch, key) => {
@@ -169,6 +172,17 @@ export function PipelineTab({
       };
       if (key.upArrow) return move(-1);
       if (key.downArrow || key.tab) return move(1);
+      if (f.type === "choice" && f.key === "account") {
+        const list = sub.accounts;
+        const cur = list.indexOf(sub.values.account ?? "default");
+        const n = list.length;
+        if (key.leftArrow || key.rightArrow) {
+          const next = cur < 0 ? 0 : (cur + (key.leftArrow ? n - 1 : 1)) % Math.max(1, n);
+          return setSub({ ...sub, values: { ...sub.values, account: list[next] ?? "default" } });
+        }
+        if (key.return) return move(1);
+        return;
+      }
       if (f.type === "choice") {
         const project = sub.values.project ?? sub.project;
         const n = validFor(project).length;
@@ -255,7 +269,7 @@ export function PipelineTab({
   const bodyH = Math.max(3, height - footerH);
   const keysLine = (() => {
     switch (sub.kind) {
-      case "new": return "↑↓/Tab field  ←→ pipeline  type to edit  ⏎ next (on the last field: queue it)  esc cancel";
+      case "new": return "↑↓/Tab field  ←→ pipeline/account  type to edit  ⏎ next (on the last field: queue it)  esc cancel";
       case "reject": return "type your note  Tab requeue/discard  ⏎ send  esc cancel";
       case "confirm-rm": return `delete ${sel?.id ?? "?"}, its sessions, branch and worktree? y yes, any other key no`;
       case "diff": return "↑↓ j/k scroll  space/PgDn page  [ ] previous/next file  esc back";
@@ -336,6 +350,16 @@ export function PipelineTab({
         {fields.map((f, i) => {
           const on = i === sub.field;
           const label = padR(`${on ? "›" : " "} ${f.label}${"required" in f && f.required ? "*" : ""}`, 16);
+          if (f.type === "choice" && f.key === "account") {
+            const cur = sub.values.account ?? "default";
+            return (
+              <Text key={f.key} wrap="truncate-end">
+                <Text bold={on}>{label}</Text>
+                {sub.accounts.map((a) => <Text key={a} inverse={a === cur} color={a === cur ? "magenta" : undefined} dimColor={a !== cur}>{` ${a} `}</Text>)}
+                {sub.accounts.includes(cur) ? null : <Text color="red">{` ${cur} (no such account) `}</Text>}
+              </Text>
+            );
+          }
           if (f.type === "choice") {
             return (
               <Text key={f.key} wrap="truncate-end">

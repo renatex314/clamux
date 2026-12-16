@@ -220,4 +220,52 @@ describe("clamux pipeline", () => {
       fs.rmSync(path.join(userDir, "pinned.yaml"), { force: true });
     }
   });
+
+  test("a task runs under the account it was queued with, not the pipeline's", async () => {
+    const accounts = path.join(tmp, ".clamux/accounts.json");
+    const dirOf = (n) => path.join(tmp, `acc-${n}`);
+    for (const n of ["work", "other"]) fs.mkdirSync(dirOf(n), { recursive: true });
+    fs.mkdirSync(path.dirname(accounts), { recursive: true });
+    fs.writeFileSync(accounts, JSON.stringify({ work: { dir: dirOf("work") }, other: { dir: dirOf("other") }, dev: { agent: "codex", dir: dirOf("dev") } }));
+    const pipe = path.join(proj, ".clamux/pipelines/acct.yaml");
+    fs.writeFileSync(pipe, "name: acct\naccount: other\ninputs:\n  goal: text\nstages:\n  - id: implement\n    type: agent\n    prompt: \"Do {{goal}}\"\n  - id: approve\n    type: human\n");
+    try {
+      setFake({ "implement.write": "acct" });
+      await clamux("pipeline", "new", "a1", "-p", "acct", "--dir", proj, "--goal", "g", "--account", "work");
+      assert.equal(task("a1").account, "work");
+      // The pipeline's account: changing later does not move the task.
+      fs.writeFileSync(pipe, fs.readFileSync(pipe, "utf8").replace("account: other", "account: nope"));
+      await clamux("pipeline", "run", "--until-idle");
+      const t = task("a1");
+      assert.equal(t.status, "awaiting", t.message);
+      const saved = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/saved/a1-implement.json"), "utf8"));
+      assert.equal(saved.account, "work");
+      // Its folder was trusted in that account's config, not the default one.
+      const trusted = JSON.parse(fs.readFileSync(path.join(dirOf("work"), ".claude.json"), "utf8"));
+      assert.equal(trusted.projects[fs.realpathSync(t.worktree)].hasTrustDialogAccepted, true);
+      assert.match(await clamux("pipeline", "show", "a1"), /^account +work$/m);
+      assert.match(await clamux("pipeline", "ls"), /a1 .* work /);
+
+      // Without --account it takes the pipeline's; "default" is the default login; an unknown one (or another
+      // agent's) is refused with the list.
+      fs.writeFileSync(pipe, fs.readFileSync(pipe, "utf8").replace("account: nope", "account: other"));
+      await clamux("pipeline", "new", "a2", "-p", "acct", "--dir", proj);
+      assert.equal(task("a2").account, "other");
+      await clamux("pipeline", "new", "a3", "-p", "acct", "--dir", proj, "-A", "default");
+      assert.equal(task("a3").account, "default");
+      for (const bad of ["nope", "dev"]) {
+        assert.match(await clamuxFails("pipeline", "new", "a4", "-p", "acct", "--dir", proj, "-A", bad), new RegExp(`no account "${bad}"; the accounts are: default, other, work`));
+      }
+      const file = path.join(tmp, "a4.yaml");
+      fs.writeFileSync(file, `pipeline: acct\ndir: ${JSON.stringify(proj)}\naccount: work\n`);
+      await clamux("pipeline", "add", file);
+      assert.equal(task("a4").account, "work");
+      fs.writeFileSync(file, `id: a5\npipeline: acct\ndir: ${JSON.stringify(proj)}\naccount: nope\n`);
+      assert.match(await clamuxFails("pipeline", "add", file), /no account "nope"/);
+    } finally {
+      for (const id of ["a1", "a2", "a3", "a4"]) await clamux("pipeline", "rm", id).catch(() => {});
+      fs.rmSync(pipe, { force: true });
+      fs.rmSync(accounts, { force: true });
+    }
+  });
 });

@@ -39,6 +39,11 @@ export interface Task {
   /** The project folder (a git repository for worktree pipelines). */
   project: string;
   pipeline: string;
+  /**
+   * The account its sessions run under, fixed when it was queued (`default`: the default login), so a pipeline
+   * changed later does not move a task in progress. Absent in tasks queued before it existed: they use the pipeline's.
+   */
+  account?: string;
   inputs: Record<string, string | string[]>;
   status: TaskStatus;
   /** Index of the current top-level stage. */
@@ -83,6 +88,12 @@ export function readTask(id: string): Task | null {
   }
 }
 
+/** The account a task's sessions run under; undefined is the default login. */
+export function taskAccount(t: Task, pipelineAccount: string | undefined): string | undefined {
+  const a = t.account ?? pipelineAccount;
+  return a && a !== "default" ? a : undefined;
+}
+
 export function writeTask(t: Task): void {
   t.updatedAt = Date.now();
   fs.mkdirSync(TASK_DIR(), { recursive: true });
@@ -105,10 +116,10 @@ export function listTasks(): Task[] {
   return names.map((f) => readTask(f.slice(0, -5))).filter((t): t is Task => !!t).sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export function newTask(id: string, project: string, pipeline: string, inputs: Task["inputs"]): Task {
+export function newTask(id: string, project: string, pipeline: string, inputs: Task["inputs"], account?: string): Task {
   const now = Date.now();
   return {
-    id, project, pipeline, inputs, status: "queued", stage: 0, visits: {}, gotos: {}, feedback: null, results: {},
+    id, project, pipeline, ...(account ? { account } : {}), inputs, status: "queued", stage: 0, visits: {}, gotos: {}, feedback: null, results: {},
     history: [{ t: now, text: `queued (pipeline ${pipeline})` }], sessions: {}, flags: [], cost: 0, costs: {}, denials: {},
     createdAt: now, updatedAt: now,
   };

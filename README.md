@@ -235,6 +235,7 @@ inputs:                      # what a task of this pipeline asks for (the new-ta
   allowedPaths: { type: list, label: may change }   # files outside these get a ⚑ flag, not a failure
 workspace: worktree          # or dir: work in the project folder, no branch, no merge
 dir: ~/work/payments-api     # optional: the project this pipeline runs in (absolute or ~; must exist)
+account: work                # optional: the account its tasks run under by default (see Accounts)
 permissions:                 # for every agent stage (Claude Code rules)
   mode: acceptEdits
   allow: ["Bash(npm test *)"]
@@ -274,6 +275,7 @@ How a task moves:
 - Every `goto` needs a `max`. When it is used up, or an outcome has no `goto`, the task stops as `needs-you`: `retry` runs the stage again, `reject` sends it back or ends it.
 - A `parallel` stage runs its agent stages at the same time, in the same worktree.
 - A pipeline with `dir:` is tied to that folder, for a pipeline that only works there (its `.mcp.json`, its `CLAUDE.md`). `clamux pipeline new`/`add` without a folder, and the dashboard's new-task form, put the task in it; a different `--dir` is refused. `clamux pipeline check` fails if the folder does not exist. A pipeline in `~/.clamux/pipelines/` is still found from any folder, unless that project has one of the same name.
+- Each task runs under one [account](#accounts): `clamux pipeline new --account <name>` (`-A`), `account:` in a `pipeline add` file, or the account field of the dashboard's new-task form (`←` `→`, it starts at the pipeline's), else the pipeline's `account:`, else the default login (`default`). An account that does not exist (or is not a Claude Code one) is refused with the list of valid ones. The account is saved in the task when it is queued, so changing the pipeline's `account:` later does not move a task in progress. `pipeline ls` and `show` show it.
 - Prompts can use the task's inputs and `{{task}}`, `{{branch}}`, `{{base}}`, `{{round}}`, `{{feedback}}`, `{{changes}}` (files changed so far) and `{{previous.<stage>}}` (that stage's summary). `{{#x}}...{{/x}}` is kept only when `x` is set.
 - Permission prompts are denied and the agent is told why, up to `maxDenials` (default 3) per stage; then the task stops for you. Folders the pipeline works in are marked as trusted in Claude Code's config, so sessions don't stop on the trust prompt.
 - The runner runs two tasks at a time (`--parallel N`), and holds new agent stages while the 5-hour limit is projected over `pauseAt` (default 90%). Stopping it leaves running tasks as they are; the next runner picks them up.

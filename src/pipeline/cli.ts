@@ -3,11 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { parse as parseYaml } from "yaml";
+import { readAccounts } from "../accounts.js";
 import { selfPath } from "../paths.js";
 import { fmtUsd } from "../usage/format.js";
 import {
   findPipeline, isBroken, listPipelines, loadPipelineFile, projectPipelineDir, samePath, stageNames, userPipelineDir,
-  type Pipeline,
+  type Broken, type Pipeline,
 } from "./defs.js";
 import { diffText } from "./git.js";
 import { Runner, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
@@ -19,11 +20,12 @@ import { TEMPLATES } from "./templates.js";
 export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of agents, checks and your approval
 
   clamux pipeline ls [--all]                 tasks (--all: finished ones too)
-  clamux pipeline new <id> [-p <pipeline>] [--dir <project>] [--goal <text>] [--set <input>=<value>]...
+  clamux pipeline new <id> [-p <pipeline>] [--dir <project>] [-A <account>] [--goal <text>] [--set <input>=<value>]...
                                              queue a task; list inputs take --set more than once; --dir defaults
-                                             to the pipeline's dir:, else this folder
-  clamux pipeline add <task.yaml>            queue a task from a file (id, pipeline, dir, inputs; dir defaults
-                                             to the pipeline's dir:, else the file's folder)
+                                             to the pipeline's dir:, else this folder; --account to the
+                                             pipeline's account:, else the default login ("default")
+  clamux pipeline add <task.yaml>            queue a task from a file (id, pipeline, dir, account, inputs; dir
+                                             defaults to the pipeline's dir:, else the file's folder)
   clamux pipeline show <id>                  stages, checks, review, flags, cost and history
   clamux pipeline diff <id>                  the task's changes against its base
   clamux pipeline approve <id>               approve (at the end: merge into the base branch; nothing is pushed)
@@ -67,16 +69,29 @@ function lastStage(t: Task): string {
   return p && !isBroken(p) ? (p.stages[t.stage]?.label ?? "finishing") : "running";
 }
 
+/** The account a task runs under, by name ("default": the default login). */
+export function shownAccount(t: Task, p?: Pipeline | Broken | null): string {
+  if (t.account) return t.account;
+  const def = p === undefined ? findPipeline(t.project, t.pipeline) : p;
+  return (def && !isBroken(def) ? def.account : undefined) || "default";
+}
+
+/** The accounts a task can run under: "default" and the Claude Code accounts (pipeline stages are Claude Code). */
+export function taskAccounts(): string[] {
+  const named = Object.entries(readAccounts()).filter(([, a]) => (a.agent ?? "claude") === "claude").map(([n]) => n).sort();
+  return ["default", ...named.filter((n) => n !== "default")];
+}
+
 const pad = (s: string, n: number) => (s.length >= n ? s.slice(0, n - 1) + " " : s + " ".repeat(n - s.length));
 
 function printTasks(all: boolean): void {
   const tasks = listTasks().filter((t) => all || !["merged", "done", "rejected"].includes(t.status));
   if (!tasks.length) return void console.log(all ? "no tasks" : "no tasks (clamux pipeline new <id> to queue one; --all shows finished ones)");
-  console.log(`${pad("ID", 19)}${pad("PROJECT", 16)}${pad("PIPELINE", 14)}${pad("STATUS", 16)}${pad("ROUND", 7)}${pad("FLAGS", 7)}${pad("COST", 9)}AGE`);
+  console.log(`${pad("ID", 19)}${pad("PROJECT", 16)}${pad("PIPELINE", 14)}${pad("ACCOUNT", 12)}${pad("STATUS", 16)}${pad("ROUND", 7)}${pad("FLAGS", 7)}${pad("COST", 9)}AGE`);
   for (const t of tasks) {
     const round = Math.max(0, ...Object.values(t.visits));
     console.log(
-      `${pad(t.id, 19)}${pad(path.basename(t.project), 16)}${pad(t.pipeline, 14)}${pad(taskState(t), 16)}${pad(round ? String(round) : "-", 7)}` +
+      `${pad(t.id, 19)}${pad(path.basename(t.project), 16)}${pad(t.pipeline, 14)}${pad(shownAccount(t), 12)}${pad(taskState(t), 16)}${pad(round ? String(round) : "-", 7)}` +
         `${pad(t.flags.length ? String(t.flags.length) : "-", 7)}${pad(t.cost ? fmtUsd(t.cost) : "-", 9)}${age(t.createdAt)}`,
     );
   }
@@ -104,6 +119,7 @@ export function taskDetails(t: Task): string[] {
   }
   out.push("");
   out.push(`pipeline  ${t.pipeline}${p ? ` · ${shortPath(p.source, t.project)}` : " (not found)"}`);
+  out.push(`account   ${shownAccount(t, p)}`);
   if (p && !isBroken(p)) {
     out.push(`stages    ${p.stages.map((s, i) => {
       const r = t.results[s.id];
@@ -180,7 +196,9 @@ export function resolveProject(name: string, given: string | undefined, fallback
 }
 
 /** Checks a task's inputs against the pipeline and queues it. Shared with the dashboard. */
-export function queueTask(id: string, project: string, pipelineName: string, inputs: Task["inputs"]): { ok: true; task: Task } | { ok: false; error: string } {
+export function queueTask(
+  id: string, project: string, pipelineName: string, inputs: Task["inputs"], account?: string,
+): { ok: true; task: Task } | { ok: false; error: string } {
   if (!validTaskId(id)) return { ok: false, error: "the id may only contain letters, digits, - and _ (max 24, starting with a letter or digit)" };
   if (readTask(id)) return { ok: false, error: `a task '${id}' already exists` };
   if (!fs.existsSync(project) || !fs.statSync(project).isDirectory()) return { ok: false, error: `not a directory: ${project}` };
@@ -192,7 +210,14 @@ export function queueTask(id: string, project: string, pipelineName: string, inp
     const v = inputs[k];
     if (d.required && (!v || (Array.isArray(v) && !v.length))) return { ok: false, error: `${p.name} needs "${k}"` };
   }
-  const t = newTask(id, project, p.name, inputs);
+  // Fixed in the task now, so a later change to the pipeline's account: does not move it.
+  const acct = account || p.account || "default";
+  const valid = taskAccounts();
+  if (!valid.includes(acct)) {
+    const from = account ? "" : ` (the account: of pipeline "${p.name}")`;
+    return { ok: false, error: `no account "${acct}"${from}; the accounts are: ${valid.join(", ")} (clamux account ls)` };
+  }
+  const t = newTask(id, project, p.name, inputs, acct);
   writeTask(t);
   return { ok: true, task: t };
 }
@@ -294,7 +319,7 @@ export async function runPipeline(argv: string[]): Promise<void> {
         args: rest, allowPositionals: true,
         options: {
           pipeline: { type: "string", short: "p" }, dir: { type: "string", short: "d" }, goal: { type: "string", short: "g" },
-          set: { type: "string", short: "s", multiple: true },
+          set: { type: "string", short: "s", multiple: true }, account: { type: "string", short: "A" },
         },
       });
       const id = positionals[0] ?? die("usage: clamux pipeline new <id> [-p <pipeline>] [--goal <text>] [--set <input>=<value>]...");
@@ -302,15 +327,16 @@ export async function runPipeline(argv: string[]): Promise<void> {
       const where = resolveProject(name, values.dir === undefined ? undefined : path.resolve(values.dir), path.resolve("."));
       if (!where.ok) die(where.error);
       const { project, pipeline: p } = where;
-      const r = queueTask(id, project, name, buildInputs(p, values.set ?? [], { goal: values.goal }));
+      const r = queueTask(id, project, name, buildInputs(p, values.set ?? [], { goal: values.goal }), values.account);
       if (!r.ok) die(r.error);
-      console.log(`queued ${id} (${name}: ${stageNames(p)})${p.dir ? ` in ${project}` : ""}${readRunner() ? "" : " · the runner is off: clamux pipeline start"}`);
+      const acct = r.task.account !== "default" ? ` · account ${r.task.account}` : "";
+      console.log(`queued ${id} (${name}: ${stageNames(p)})${p.dir ? ` in ${project}` : ""}${acct}${readRunner() ? "" : " · the runner is off: clamux pipeline start"}`);
       return;
     }
     case "add": {
       const file = rest[0] ?? die("usage: clamux pipeline add <task.yaml>");
       const raw = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-      if (!raw || typeof raw !== "object") die("the task file must be a mapping (id, pipeline, dir, inputs)");
+      if (!raw || typeof raw !== "object") die("the task file must be a mapping (id, pipeline, dir, account, inputs)");
       const id = String(raw.id ?? path.basename(file).replace(/\.ya?ml$/, ""));
       const given = raw.dir ?? raw.project;
       const name = String(raw.pipeline ?? "code-change");
@@ -320,9 +346,10 @@ export async function runPipeline(argv: string[]): Promise<void> {
       const inputs: Task["inputs"] = {};
       const fields = (raw.inputs && typeof raw.inputs === "object" ? raw.inputs : {}) as Record<string, unknown>;
       for (const [k, v] of Object.entries(fields)) inputs[k] = Array.isArray(v) ? v.map(String) : String(v);
-      const r = queueTask(id, project, name, inputs);
+      if (raw.account !== undefined && raw.account !== null && typeof raw.account !== "string") die("account must be the name of an account");
+      const r = queueTask(id, project, name, inputs, typeof raw.account === "string" ? raw.account : undefined);
       if (!r.ok) die(r.error);
-      return void console.log(`queued ${id}`);
+      return void console.log(`queued ${id}${r.task.account !== "default" ? ` (account ${r.task.account})` : ""}`);
     }
     case "show": {
       const t = readTask(rest[0] ?? die("usage: clamux pipeline show <id>")) ?? die(`no task '${rest[0]}'`);

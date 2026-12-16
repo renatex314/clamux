@@ -7,7 +7,7 @@ import { findPipeline, isBroken, isSuccess, render, type AgentStage, type Pipeli
 import {
   changes, commitAll, currentBranch, ensureWorktree, git, isRepo, mergeInto, removeWorktree, run, scopeFlags,
 } from "./git.js";
-import { FINISHED, listTasks, logEvent, readTask, removeTask, worktreeDir, writeRunner, writeTask, type Check, type StageResult, type Task } from "./tasks.js";
+import { FINISHED, listTasks, logEvent, readTask, removeTask, taskAccount, worktreeDir, writeRunner, writeTask, type Check, type StageResult, type Task } from "./tasks.js";
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((r) => {
   const t = setTimeout(r, ms);
@@ -149,7 +149,7 @@ export class Runner {
   private async prepare(t: Task, p: Pipeline): Promise<void> {
     if (p.workspace === "dir") {
       t.worktree = t.project;
-      ensureTrusted(t.project, p.account);
+      ensureTrusted(t.project, taskAccount(t, p.account));
       return;
     }
     if (!(await isRepo(t.project))) throw new Error(`${t.project} is not a git repository (worktree pipelines need one)`);
@@ -159,7 +159,7 @@ export class Runner {
     t.branch ??= `pipeline/${t.id}`;
     t.worktree ??= worktreeDir(t.id);
     await ensureWorktree(t.project, t.worktree, t.branch, t.baseCommit);
-    ensureTrusted(t.worktree, p.account);
+    ensureTrusted(t.worktree, taskAccount(t, p.account));
   }
 
   private async runStage(t: Task, p: Pipeline, stage: Stage): Promise<StageResult> {
@@ -214,7 +214,7 @@ export class Runner {
     if (!p.pauseAt) return;
     let said = false;
     for (;;) {
-      const st = limitStatus(p.account || "default");
+      const st = limitStatus(taskAccount(t, p.account) ?? "default");
       const five = st?.five;
       if (!five || five.expired || five.projected < p.pauseAt || this.opts.signal.aborted) break;
       if (!said) this.log(t, `paused: the 5-hour limit is projected at ${Math.round(five.projected)}% (pauses over ${p.pauseAt}%)`);
@@ -247,12 +247,12 @@ export class Runner {
     const cx = this.cx;
     const reuse = s.keepSession && round > 1;
     if (!cx.get(name)?.live || !reuse) {
-      await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: p.account ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
+      await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
         // A session left over from an earlier attempt: replace it.
         if (!(e instanceof Error) || !/exists|saved/.test(e.message)) throw e;
         await cx.kill(name).catch(() => {});
         try { cx.forget(name); } catch { /* gone */ }
-        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: p.account ?? "", notify: false, group: SESSION_GROUP });
+        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP });
       });
     }
     await waitReady(cx, name);
