@@ -11,7 +11,7 @@ import {
   type Broken, type Pipeline,
 } from "./defs.js";
 import { diffText } from "./git.js";
-import { Runner, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
+import { Runner, answerTask, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
 import {
   EVENTS_FILE, PIPE_DIR, RUNNER_LOG, listTasks, newTask, readRunner, readTask, validTaskId, writeRunner, writeTask, type Task,
 } from "./tasks.js";
@@ -29,6 +29,9 @@ export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of a
   clamux pipeline show <id>                  stages, checks, review, flags, cost and history
   clamux pipeline diff <id>                  the task's changes against its base
   clamux pipeline approve <id>               approve (at the end: merge into the base branch; nothing is pushed)
+  clamux pipeline answer <id> -m <text> | -m - | -F <file>
+                                             answer the questions of a task that asks you (?): the same stage
+                                             goes on with your answer (-m -: read it from stdin)
   clamux pipeline reject <id> [-m <note>] [--discard]
                                              send it back with your note, or end it and delete its branch
   clamux pipeline retry <id>                 run the stage a stopped task stopped at again
@@ -61,7 +64,7 @@ const age = (ms: number) => {
 /** What a task is doing, in a word or two: the stage it is in, or how it ended. */
 export function taskState(t: Task): string {
   if (t.status === "running") return Object.keys(t.visits).length ? lastStage(t) : "starting";
-  return t.status === "awaiting" ? "awaiting you" : t.status;
+  return t.status === "awaiting" ? "awaiting you" : t.status === "asking" ? "? asks you" : t.status;
 }
 
 function lastStage(t: Task): string {
@@ -110,7 +113,13 @@ function shortPath(file: string, project: string): string {
 export function taskDetails(t: Task): string[] {
   const p = findPipeline(t.project, t.pipeline);
   const out: string[] = [];
-  out.push(`${t.id} · ${path.basename(t.project)} · ${taskState(t)}${t.message ? ` · ${t.message.split("\n")[0]}` : ""}`);
+  const head = t.status === "asking" ? " · questions below" : t.message ? ` · ${t.message.split("\n")[0]}` : "";
+  out.push(`${t.id} · ${path.basename(t.project)} · ${taskState(t)}${head}`);
+  if (t.status === "asking") {
+    out.push("", `questions for you (${p && !isBroken(p) ? p.stages[t.stage]?.id ?? "?" : "?"})`);
+    for (const l of (t.message ?? "").split("\n")) out.push(`  ${l}`);
+    out.push(`  → clamux pipeline answer ${t.id} -m "1: a  2: b"`);
+  }
   const defs = p && !isBroken(p) ? p.inputs : {};
   for (const [k, v] of Object.entries(t.inputs)) {
     const label = defs[k]?.label ?? k;
@@ -123,8 +132,8 @@ export function taskDetails(t: Task): string[] {
   if (p && !isBroken(p)) {
     out.push(`stages    ${p.stages.map((s, i) => {
       const r = t.results[s.id];
-      const mark = i === t.stage && (t.status === "running" || t.status === "awaiting" || t.status === "needs-you")
-        ? (t.status === "running" ? "◐" : t.status === "awaiting" ? "◆" : "✗")
+      const mark = i === t.stage && (t.status === "running" || t.status === "awaiting" || t.status === "needs-you" || t.status === "asking")
+        ? (t.status === "running" ? "◐" : t.status === "awaiting" ? "◆" : t.status === "asking" ? "?" : "✗")
         : r ? (["done", "pass", "approve", "approved", "ok", "success"].includes(r.outcome.toLowerCase()) ? "✓" : "✗") : "○";
       return `${mark} ${s.id}`;
     }).join(" ── ")}`);
@@ -142,7 +151,7 @@ export function taskDetails(t: Task): string[] {
     for (const l of res.summary.split("\n")) out.push(`  ${l}`);
   }
   if (t.feedback) { out.push("", "feedback for the next round"); for (const l of t.feedback.split("\n").slice(0, 12)) out.push(`  ${l}`); }
-  if (t.message && t.message.includes("\n")) { out.push("", "why it stopped"); for (const l of t.message.split("\n")) out.push(`  ${l}`); }
+  if (t.status !== "asking" && t.message && t.message.includes("\n")) { out.push("", "why it stopped"); for (const l of t.message.split("\n")) out.push(`  ${l}`); }
   out.push("", "history");
   for (const e of t.history.slice(-14)) out.push(`  ${new Date(e.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${e.stage ? `${e.stage} ` : ""}${e.text}`);
   return out;
@@ -366,6 +375,19 @@ export async function runPipeline(argv: string[]): Promise<void> {
       if (!r.ok) process.exit(1);
       return;
     }
+    case "answer": {
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { message: { type: "string", short: "m" }, file: { type: "string", short: "F" } } });
+      const usage = 'usage: clamux pipeline answer <id> -m "1: a  2: b" (or -m - for stdin, -F <file>)';
+      const id = positionals[0] ?? die(usage);
+      if (values.message !== undefined && values.file !== undefined) die("give the answer with -m or -F, not both");
+      const text = values.file !== undefined ? fs.readFileSync(values.file, "utf8")
+        : values.message === "-" ? fs.readFileSync(0, "utf8")
+        : values.message ?? die(usage);
+      const r = answerTask(id, text);
+      console.log(r.message);
+      if (!r.ok) process.exit(1);
+      return;
+    }
     case "reject": {
       const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { message: { type: "string", short: "m" }, discard: { type: "boolean" } } });
       const r = await rejectTask(positionals[0] ?? die("usage: clamux pipeline reject <id> [-m <note>] [--discard]"), values.message ?? "", !!values.discard);
@@ -423,7 +445,7 @@ export async function runPipeline(argv: string[]): Promise<void> {
       console.log(r ? `runner: on · pid ${r.pid} · ${r.parallel} parallel · since ${clock(r.startedAt)}` : "runner: off");
       const ts = listTasks();
       const n = (s: Task["status"]) => ts.filter((t) => t.status === s).length;
-      return void console.log(`tasks: ${n("running")} running · ${n("awaiting")} awaiting you · ${n("needs-you")} need you · ${n("queued")} queued`);
+      return void console.log(`tasks: ${n("running")} running · ${n("asking")} asking you · ${n("awaiting")} awaiting you · ${n("needs-you")} need you · ${n("queued")} queued`);
     }
     case "log": {
       const { values } = parseArgs({ args: rest, options: { follow: { type: "boolean", short: "f" } } });

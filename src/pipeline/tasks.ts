@@ -13,9 +13,10 @@ export const RUNNER_LOG = () => path.join(PIPE_DIR(), "runner.log");
 /**
  * queued: waiting for the runner. running: in a stage. awaiting: at a human stage, waiting for you.
  * needs-you: stopped (a limit was reached, an agent was blocked, a merge failed); retry or reject it.
+ * asking: an agent asked you something (an outcome in questions:); `answer` runs the same stage again with it.
  * merged / done / rejected: finished.
  */
-export type TaskStatus = "queued" | "running" | "awaiting" | "needs-you" | "merged" | "done" | "rejected";
+export type TaskStatus = "queued" | "running" | "awaiting" | "asking" | "needs-you" | "merged" | "done" | "rejected";
 export const FINISHED: TaskStatus[] = ["merged", "done", "rejected"];
 
 export interface Check { cmd: string; ok: boolean; ms: number; tail: string }
@@ -70,7 +71,7 @@ export interface Task {
   cost: number;
   /** USD per session. */
   costs: Record<string, number>;
-  /** Why the task stopped, when it needs you. */
+  /** Why the task stopped, when it needs you; the agent's questions, when it is asking. */
   message?: string;
   /** Permission prompts denied so far, per stage. */
   denials: Record<string, number>;
