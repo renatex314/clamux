@@ -220,7 +220,7 @@ clamux pipeline approve trust-preaccept                      # merge into the ba
 clamux pipeline reject trust-preaccept -m "keep host.ts as it was"   # back to the implementer with your note
 ```
 
-The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it): tasks by project, the selected task's stages, checks, scope flags, review and history, and a live view of the stage at work. Keys: `a` approve, `r` reject with a note, `R` retry, `d` diff, `t` attach to the stage's session, `n` new task, `P` pipelines, `p` runner on/off, `x` delete.
+The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it): tasks by project, the selected task's stages, checks, scope flags, review and history, and a live view of the stage at work. Keys: `a` approve, `r` reject with a note, `R` retry, `d` diff, `t` attach to the stage's session, `n` new task, `P` pipelines, `p` runner on/off, `x` delete. `⏎` opens the task's details full screen. There, and in the diff, long lines wrap (`↑` `↓` `j` `k`, `space` and `PgUp`/`PgDn` scroll by screen rows). `w` turns the wrap off; then `←` `→` (`h` `l`) scroll sideways 8 columns at a time, `0` goes back to the first column and `$` to the last.
 
 **Built-in pipelines**: `code-change` (implement → checks → review → approve, the default), `single-agent`, `research` and `parallel` (two agents at once, then a review). `clamux pipeline pipelines` lists what a project can use and whether each one is valid.
 
