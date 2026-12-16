@@ -11,6 +11,8 @@ export default defineConfig({
     usage: "src/usage/index.ts",
     // The pipeline tab's text view (wrap and sideways scroll), for the tests.
     "pipeline-text": "src/pipeline/textview.ts",
+    // What the pipeline tab shows of a task (table columns, progress, stages), for the tests.
+    "pipeline-view": "src/pipeline/view.ts",
   },
   format: ["esm"],
   target: "node20",

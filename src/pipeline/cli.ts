@@ -16,6 +16,7 @@ import {
   EVENTS_FILE, PIPE_DIR, RUNNER_LOG, listTasks, newTask, readRunner, readTask, validTaskId, writeRunner, writeTask, type Task,
 } from "./tasks.js";
 import { TEMPLATES } from "./templates.js";
+import { stageMark } from "./view.js";
 
 export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of agents, checks and your approval
 
@@ -109,7 +110,7 @@ function shortPath(file: string, project: string): string {
   return h && file.startsWith(h + path.sep) ? "~" + file.slice(h.length) : file;
 }
 
-/** A task's details, as lines of text (also used by the dashboard). */
+/** A task's details, as lines of text (`clamux pipeline show`; the dashboard draws them from ./view.ts). */
 export function taskDetails(t: Task): string[] {
   const p = findPipeline(t.project, t.pipeline);
   const out: string[] = [];
@@ -130,13 +131,7 @@ export function taskDetails(t: Task): string[] {
   out.push(`pipeline  ${t.pipeline}${p ? ` · ${shortPath(p.source, t.project)}` : " (not found)"}`);
   out.push(`account   ${shownAccount(t, p)}`);
   if (p && !isBroken(p)) {
-    out.push(`stages    ${p.stages.map((s, i) => {
-      const r = t.results[s.id];
-      const mark = i === t.stage && (t.status === "running" || t.status === "awaiting" || t.status === "needs-you" || t.status === "asking")
-        ? (t.status === "running" ? "◐" : t.status === "awaiting" ? "◆" : t.status === "asking" ? "?" : "✗")
-        : r ? (["done", "pass", "approve", "approved", "ok", "success"].includes(r.outcome.toLowerCase()) ? "✓" : "✗") : "○";
-      return `${mark} ${s.id}`;
-    }).join(" ── ")}`);
+    out.push(`stages    ${p.stages.map((s, i) => `${stageMark(t, i, s.id)} ${s.id}`).join(" ── ")}`);
   }
   if (t.branch) out.push(`branch    ${t.branch}${t.head ? ` @ ${t.head.slice(0, 7)}` : ""} (from ${t.base}${t.baseCommit ? ` @ ${t.baseCommit.slice(0, 7)}` : ""})`);
   for (const r of Object.entries(t.results)) {

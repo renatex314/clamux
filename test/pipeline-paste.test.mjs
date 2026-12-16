@@ -94,12 +94,12 @@ describe("pipeline tab: paste", () => {
     term = pty.spawn(process.execPath, [cli], { env: { ...process.env, TERM: "xterm-256color" }, cols: COLS, rows: ROWS, cwd: project, name: "xterm-256color" });
     term.onData((d) => xt.write(d));
     await waitFor((s) => s.includes("s1"), "the dashboard with the session");
-    for (let i = 0; i < 8 && !/runner:/.test(text()); i++) {
+    for (let i = 0; i < 8 && !/runner (on|off)/.test(text()); i++) {
       await press("\t");
-      if (/runner:/.test(text())) break;
+      if (/runner (on|off)/.test(text())) break;
       await sleep(300);
     }
-    await waitFor((s) => s.includes("runner:") && s.includes("t1"), "the pipeline tab with the task");
+    await waitFor((s) => /runner (on|off)/.test(s) && s.includes("t1"), "the pipeline tab with the task");
   });
 
   after(async () => {

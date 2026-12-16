@@ -221,7 +221,15 @@ clamux pipeline reject trust-preaccept -m "keep host.ts as it was"   # back to t
 clamux pipeline answer trust-preaccept -m "1: a  2: b"       # when its agent asks you something (?)
 ```
 
-The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it): tasks by project, the selected task's stages, checks, scope flags, review and history, and a live view of the stage at work. Keys: `a` approve, `A` answer the agent's questions, `r` reject with a note, `R` retry, `d` diff, `t` attach to the stage's session, `n` new task, `P` pipelines, `p` runner on/off, `x` delete. `⏎` opens the task's details full screen. There, and in the diff, long lines wrap (`↑` `↓` `j` `k`, `space` and `PgUp`/`PgDn` scroll by screen rows). `w` turns the wrap off; then `←` `→` (`h` `l`) scroll sideways 8 columns at a time, `0` goes back to the first column and `$` to the last.
+The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it). On top, a table of the tasks (by project when there is more than one): status, task, current stage, a progress bar (stages done out of the pipeline's), cost and age; on a narrow screen AGE and then COST give way. Below, the selected task in five tabs, picked with `1`–`5` or `[` `]`:
+
+- **Summary**: what the task waits on you for (the human stage's question, the agent's questions, or why it stopped), in full; its inputs, account, pipeline, branch, base and cost; the scope flags; the newest stage output, and a live view of the stage at work.
+- **Stages**: one per line, with outcome, round and time, and the checks of `run` stages under them.
+- **Outputs**: the stages' summaries, one at a time (`←` `→`).
+- **History**: everything the task went through.
+- **Diff**: the changes on the task's branch (`d` opens it from anywhere).
+
+`↑` `↓` move in the table; `⏎` goes into the tab (`↑` `↓` choose a stage, `⏎` reads it) and `esc` comes back. In the texts, long lines wrap (`↑` `↓` `j` `k`, `space` and `PgUp`/`PgDn` scroll by screen rows); `w` turns the wrap off, then `←` `→` (`h` `l`) scroll sideways 8 columns at a time, `0` goes back to the first column and `$` to the last. In the diff, `[` `]` go to the previous/next file instead (`1`–`5` still change the tab). Keys for the task: `a` approve, `A` answer the agent's questions, `r` reject with a note, `R` retry, `t` attach to the stage's session, `x` delete; and `n` new task, `P` pipelines, `p` runner on/off. The key line shows only the ones the selected task's status takes.
 
 **Built-in pipelines**: `code-change` (implement → checks → review → approve, the default), `single-agent`, `research` and `parallel` (two agents at once, then a review). `clamux pipeline pipelines` lists what a project can use and whether each one is valid.
 
