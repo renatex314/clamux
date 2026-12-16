@@ -1,0 +1,253 @@
+import stringWidth from "string-width";
+
+/**
+ * Scrollable text for the pipeline tab: lines wrapped to the pane's width (the default) or cut to a window that
+ * scrolls sideways. Widths are terminal columns, measured with string-width (what ink itself measures with), so a
+ * wide character (日本, emoji) takes two columns and an accented letter (ç, ã, or a + combining mark) one. SGR colour
+ * codes cost no column and are kept; any other escape sequence is dropped, as are control characters.
+ */
+
+/** One row on screen: its text and the logical line it came from (for that line's colour). */
+export interface Row {
+  text: string;
+  line: number;
+}
+
+/** Where a text view is: its first visible row, its first visible column (wrap off) and whether it wraps. */
+export interface ViewPos {
+  top: number;
+  left: number;
+}
+
+/** Columns one sideways step moves. */
+export const H_STEP = 8;
+
+const TAB = 4;
+// SGR (colours) is kept; every other CSI, OSC/DCS/APC string or two-byte escape is dropped.
+const ESC_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]P^_][\s\S]*?(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/y;
+const SGR_RE = /^\x1b\[[0-9;:]*m$/;
+const RESET_RE = /^\x1b\[0*m$/;
+const segmenter = new Intl.Segmenter();
+
+type Token = { sgr: string } | { ch: string; w: number };
+
+/** Splits a line into SGR codes and visible graphemes with their widths; tabs become spaces to the next stop. */
+function tokens(s: string): Token[] {
+  const out: Token[] = [];
+  let col = 0;
+  let plain = "";
+  const flush = () => {
+    for (const { segment } of segmenter.segment(plain)) {
+      if (segment === "\t") {
+        const n = TAB - (col % TAB);
+        for (let i = 0; i < n; i++) out.push({ ch: " ", w: 1 });
+        col += n;
+        continue;
+      }
+      // Control characters (and a lone CR) would move the cursor: they are not shown.
+      const clean = segment.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f]/g, "");
+      if (!clean) continue;
+      const w = stringWidth(clean);
+      if (w === 0) continue; // a zero-width leftover (a stray joiner): it has no column to live in
+      out.push({ ch: clean, w });
+      col += w;
+    }
+    plain = "";
+  };
+  let i = 0;
+  while (i < s.length) {
+    if (s.charCodeAt(i) === 0x1b) {
+      ESC_RE.lastIndex = i;
+      const m = ESC_RE.exec(s);
+      if (m) {
+        flush();
+        if (SGR_RE.test(m[0])) out.push({ sgr: m[0] });
+        i += m[0].length;
+        continue;
+      }
+      i++; // a lone ESC
+      continue;
+    }
+    plain += s[i];
+    i++;
+  }
+  flush();
+  return out;
+}
+
+/** The width a line takes on screen, in columns. */
+export function textWidth(s: string): number {
+  let w = 0;
+  for (const t of tokens(s)) if ("ch" in t) w += t.w;
+  return w;
+}
+
+/** Builds rows out of tokens, carrying the active colours over to the next row and closing them at the end. */
+class RowBuilder {
+  rows: string[] = [];
+  private cur = "";
+  private active = "";
+  sgr(code: string) {
+    this.cur += code;
+    this.active = RESET_RE.test(code) ? "" : this.active + code;
+  }
+  text(ch: string) {
+    this.cur += ch;
+  }
+  end() {
+    this.rows.push(this.active ? `${this.cur}\x1b[0m` : this.cur);
+    this.cur = this.active;
+  }
+  finish(): string[] {
+    this.rows.push(this.active ? `${this.cur}\x1b[0m` : this.cur);
+    return this.rows;
+  }
+}
+
+/**
+ * Wraps one line to `width` columns: at the last space that fits when there is one, else in the middle of the word.
+ * The space a row breaks at is dropped; a wide character never straddles two rows. Rows after the first start with
+ * the line's own indentation (when it leaves room for text), so an indented block stays one block.
+ */
+export function wrapLine(s: string, width: number): string[] {
+  const w = Math.max(1, width);
+  const toks = tokens(s);
+  let indent = 0;
+  for (const t of toks) {
+    if ("sgr" in t) continue;
+    if (t.ch !== " ") break;
+    indent++;
+  }
+  if (indent > w / 2) indent = 0;
+  const rows = new RowBuilder();
+  let i = 0;
+  let first = true;
+  while (i < toks.length) {
+    // How far this row goes: up to its width (at least one character, even one wider than that).
+    const rowW = first ? w : w - indent;
+    if (!first) rows.text(" ".repeat(indent));
+    first = false;
+    let col = 0;
+    let j = i;
+    let lastSpace = -1;
+    let seen = false; // a space in the leading indentation is no place to break
+    while (j < toks.length) {
+      const t = toks[j]!;
+      if ("ch" in t) {
+        if (col + t.w > rowW && col > 0) break;
+        if (t.ch === " " && seen) lastSpace = j;
+        if (t.ch !== " ") seen = true;
+        col += t.w;
+      }
+      j++;
+    }
+    if (j >= toks.length) {
+      for (let k = i; k < toks.length; k++) emit(rows, toks[k]!);
+      break;
+    }
+    // At the space that did not fit, or back to the last space when there is one; that space is dropped.
+    const stop = toks[j]!;
+    const atSpace = "ch" in stop && stop.ch === " " && seen;
+    const breaks = atSpace || lastSpace > i;
+    const cutAt = atSpace ? j : breaks ? lastSpace : j;
+    for (let k = i; k < cutAt; k++) emit(rows, toks[k]!);
+    rows.end();
+    i = breaks ? cutAt + 1 : cutAt;
+  }
+  return rows.finish();
+}
+
+function emit(rows: RowBuilder, t: Token) {
+  if ("sgr" in t) rows.sgr(t.sgr);
+  else rows.text(t.ch);
+}
+
+/**
+ * The columns [left, left + width) of a line, exactly `width` wide when the line reaches that far: a wide character
+ * cut by either edge shows as spaces for its visible half, so nothing on the row shifts. Colours stay right.
+ */
+export function cropLine(s: string, left: number, width: number): string {
+  const rows = new RowBuilder();
+  const end = left + Math.max(0, width);
+  let col = 0;
+  for (const t of tokens(s)) {
+    if ("sgr" in t) { rows.sgr(t.sgr); continue; }
+    const a = col;
+    const b = col + t.w;
+    col = b;
+    if (b <= left || a >= end) continue;
+    if (a >= left && b <= end) rows.text(t.ch);
+    else rows.text(" ".repeat(Math.min(b, end) - Math.max(a, left)));
+  }
+  return rows.finish()[0]!;
+}
+
+/** The rows of a text, wrapped to `width` columns, or one row per line (cut later by `cropLine`). */
+export function layoutRows(lines: string[], width: number, wrap: boolean): Row[] {
+  const rows: Row[] = [];
+  lines.forEach((l, line) => {
+    if (!wrap) {
+      rows.push({ text: l, line });
+      return;
+    }
+    for (const text of wrapLine(l, width)) rows.push({ text, line });
+  });
+  return rows;
+}
+
+/** The widest line, in columns: how far a sideways scroll can go. */
+export function maxWidth(lines: string[]): number {
+  let m = 0;
+  for (const l of lines) m = Math.max(m, textWidth(l));
+  return m;
+}
+
+/** The keys of a text view, from ink's useInput. */
+export interface ViewKey {
+  upArrow?: boolean;
+  downArrow?: boolean;
+  leftArrow?: boolean;
+  rightArrow?: boolean;
+  pageUp?: boolean;
+  pageDown?: boolean;
+  home?: boolean;
+  end?: boolean;
+}
+
+/**
+ * Moves a text view for a key: ↑↓ j/k a row, PgUp/PgDn (and space, J/K) a page, ←→ h/l a step sideways (wrap off),
+ * Home/0 back to the first column, End/$ to the last. `rows` is the number of rows (visual ones, when wrapped),
+ * `page` how many show at once, `cols` the widest line and `width` the visible columns. Null when the key is not one
+ * of these.
+ */
+export function moveView(
+  pos: ViewPos,
+  ch: string,
+  key: ViewKey,
+  { rows, page, wrap, cols, width }: { rows: number; page: number; wrap: boolean; cols: number; width: number },
+): ViewPos | null {
+  const maxTop = Math.max(0, rows - page);
+  const maxLeft = wrap ? 0 : Math.max(0, cols - width);
+  const top = (t: number) => ({ top: Math.max(0, Math.min(maxTop, t)), left: Math.min(pos.left, maxLeft) });
+  const left = (l: number) => ({ top: Math.min(pos.top, maxTop), left: Math.max(0, Math.min(maxLeft, l)) });
+  if (key.downArrow || ch === "j") return top(pos.top + 1);
+  if (key.upArrow || ch === "k") return top(pos.top - 1);
+  if (key.pageDown || ch === " " || ch === "J") return top(pos.top + Math.max(1, page));
+  if (key.pageUp || ch === "K") return top(pos.top - Math.max(1, page));
+  if (wrap) return null;
+  if (key.rightArrow || ch === "l") return left(pos.left + H_STEP);
+  if (key.leftArrow || ch === "h") return left(pos.left - H_STEP);
+  if (key.home || ch === "0") return left(0);
+  if (key.end || ch === "$") return left(maxLeft);
+  return null;
+}
+
+/**
+ * The row to show at the top after the wrap is toggled, so the same logical line stays in view: the first row of the
+ * line that was at the top.
+ */
+export function topAfterToggle(before: Row[], top: number, after: Row[]): number {
+  const line = before[top]?.line ?? 0;
+  const i = after.findIndex((r) => r.line >= line);
+  return i < 0 ? Math.max(0, after.length - 1) : i;
+}
