@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { selfPath } from "../paths.js";
 import { fmtUsd } from "../usage/format.js";
 import {
-  findPipeline, isBroken, listPipelines, loadPipelineFile, projectPipelineDir, stageNames, userPipelineDir, type Pipeline,
+  feedbackNotes, findPipeline, isBroken, listPipelines, loadPipelineFile, projectPipelineDir, stageNames, userPipelineDir, type Pipeline,
 } from "./defs.js";
 import { diffText } from "./git.js";
 import { Runner, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
@@ -376,7 +376,10 @@ export async function runPipeline(argv: string[]): Promise<void> {
       let bad = 0;
       for (const p of items) {
         if (isBroken(p)) { bad++; console.log(`✗ ${p.name} (${p.source})`); p.errors.forEach((e) => console.log(`    ${e}`)); }
-        else console.log(`✓ ${p.name} (${p.source}): ${stageNames(p)}`);
+        else {
+          console.log(`✓ ${p.name} (${p.source}): ${stageNames(p)}`);
+          for (const n of feedbackNotes(p)) console.log(`    note: ${n}`);
+        }
       }
       if (bad) process.exit(1);
       return;

@@ -345,3 +345,46 @@ export function render(template: string, vars: Vars): string {
 export function stageNames(p: Pipeline): string {
   return p.stages.map((s) => (s.type === "parallel" ? `${s.id} (${s.stages.map((x) => x.id).join(" ∥ ")})` : s.id)).join(" → ");
 }
+
+/** Whether a prompt shows the feedback: `{{feedback}}` or a `{{#feedback}}...{{/feedback}}` section. */
+export function usesFeedback(prompt: string): boolean {
+  return /\{\{\s*#?\s*feedback\s*\}\}/.test(prompt);
+}
+
+export const FEEDBACK_HEADING = "## Feedback from the previous round";
+
+/**
+ * The prompt an agent gets: the template filled in, plus the feedback in its own section when there is some and the
+ * template does not show it. Without this a reject note (or a reviewer's notes) sent to a stage whose prompt has no
+ * `{{feedback}}` would be lost without a word.
+ */
+export function stagePrompt(template: string, vars: Vars): string {
+  const text = render(template, vars);
+  const fb = typeof vars.feedback === "string" ? vars.feedback.trim() : "";
+  return fb && !usesFeedback(template) ? `${text}\n\n${FEEDBACK_HEADING}\n\n${fb}` : text;
+}
+
+/**
+ * Agent stages a task can be sent back to with feedback (the target of a goto, or of a reject: the stage's `reject`
+ * goto or, without one, the first agent stage) whose prompt does not show it. Not an error: the runner appends the
+ * feedback to those prompts. Each entry is a line for `clamux pipeline check`.
+ */
+export function feedbackNotes(p: Pipeline): string[] {
+  const from = new Map<string, string[]>();
+  const add = (to: string, by: string) => from.set(to, [...(from.get(to) ?? []), by]);
+  for (const s of p.stages) for (const g of s.goto) add(g.to, `${s.id} on ${g.on}`);
+  // A reject from a stage without a reject goto lands on the first agent stage.
+  const first = p.stages.find((s) => s.type === "agent" || s.type === "parallel");
+  if (first && !(from.get(first.id) ?? []).some((b) => / on reject$/i.test(b))) add(first.id, "a reject");
+  const notes: string[] = [];
+  for (const s of p.stages) {
+    const by = from.get(s.id);
+    if (!by) continue;
+    const agents = s.type === "agent" ? [s] : s.type === "parallel" ? s.stages : [];
+    for (const a of agents) {
+      if (usesFeedback(a.prompt)) continue;
+      notes.push(`stage "${a.id}" gets feedback (${by.join(", ")}) but its prompt has no {{feedback}}: it is appended at the end, under "${FEEDBACK_HEADING}"`);
+    }
+  }
+  return notes;
+}

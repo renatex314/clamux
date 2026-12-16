@@ -3,7 +3,7 @@ import { readGroups, setGroup } from "../sessions.js";
 import { limitStatus } from "../usage/limits.js";
 import { transcriptCost } from "../usage/scan.js";
 import { StageError, agentArgs, ensureTrusted, extractJson, lastLines, replyFooter, turn, waitReady } from "./agent.js";
-import { findPipeline, isBroken, isSuccess, render, type AgentStage, type Pipeline, type Stage, type Vars } from "./defs.js";
+import { findPipeline, isBroken, isSuccess, stagePrompt, type AgentStage, type Pipeline, type Stage, type Vars } from "./defs.js";
 import {
   changes, commitAll, currentBranch, ensureWorktree, git, isRepo, mergeInto, removeWorktree, run, scopeFlags,
 } from "./git.js";
@@ -243,7 +243,7 @@ export class Runner {
     const name = sessionName(t.id, s.id);
     t.sessions[s.id] = name;
     if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
-    const prompt = render(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
+    const prompt = stagePrompt(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
     const cx = this.cx;
     const reuse = s.keepSession && round > 1;
     if (!cx.get(name)?.live || !reuse) {
