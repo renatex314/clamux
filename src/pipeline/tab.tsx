@@ -14,7 +14,7 @@ import { FINISHED, listTasks, readRunner, type Task } from "./tasks.js";
 import { cropLine, layoutRows, maxWidth, moveView, textWidth, topAfterToggle, type Row } from "./textview.js";
 import {
   STATUS, age, askBlock, currentStage, duration, historyLines, lastOutput, markColor, outputs, progress, progressBar,
-  stageRows, stageText, stageTime, summaryFields, tableColumns, type Line,
+  markdownLines, stageRows, stageText, stageTime, summaryFields, tableColumns, type Line,
 } from "./view.js";
 
 // Modal screens: a prompt or form that has the keyboard, or a full-screen view. "list" is the table and the tabs.
@@ -221,13 +221,13 @@ export function PipelineTab({
     if (view.tab === T_SUMMARY) return { header: null, lines: summaryLines(sel, p, !!runner, contentW), always: true };
     if (view.tab === T_STAGES && view.reading) {
       const s = stageAt(view.stage);
-      return s?.id ? { header: null, lines: stageText(sel, s.id) } : null;
+      return s?.id ? { header: null, lines: stageText(sel, s.id, viewW) } : null;
     }
     if (view.tab === T_OUTPUTS) {
       const o = outs[outIdx];
       if (!o) return { header: null, lines: [{ text: "No stage has left a summary yet.", dim: true }] as Line[] };
       const header: Line = { text: `‹ ${outIdx + 1}/${outs.length} ›  ${o.id} (round ${o.r.round}) → ${o.r.outcome}${o.r.ms ? ` · ${duration(o.r.ms)}` : ""}`, bold: true };
-      return { header, lines: o.r.summary!.split("\n").map((l) => ({ text: l })) };
+      return { header, lines: markdownLines(o.r.summary!, "", viewW) };
     }
     if (view.tab === T_HISTORY) return { header: null, lines: historyLines(sel) };
     if (view.tab === T_DIFF) {
@@ -242,9 +242,10 @@ export function PipelineTab({
     return null;
   })();
   const textLines = text ? text.lines.map((l) => l.text) : [];
+  const textHangs = text ? text.lines.map((l: Line) => l.hang) : [];
   const textWrap = text && "always" in text ? true : wrap;
   const textW = textWrap ? contentW : viewW;
-  const textRows = text ? layoutRows(textLines, textW, textWrap) : [];
+  const textRows = text ? layoutRows(textLines, textW, textWrap, textHangs) : [];
   const textPage = Math.max(1, contentH - (text?.header ? 1 : 0) - (view.tab === T_SUMMARY ? peekH : 0));
   /** More of the text below the page. */
   const textMore = textRows.length > Math.min(view.top, Math.max(0, textRows.length - textPage)) + textPage;
@@ -269,7 +270,7 @@ export function PipelineTab({
   /** Turns the wrap on or off, keeping the same line at the top. */
   const toggleWrap = () => {
     const next = !wrap;
-    const after = layoutRows(textLines, Math.max(1, next ? contentW : contentW - 2), next);
+    const after = layoutRows(textLines, Math.max(1, next ? contentW : contentW - 2), next, textHangs);
     setWrap(next);
     say(next ? "wrap on" : "wrap off · ←→ scroll sideways");
     setView({ ...view, top: topAfterToggle(textRows, textTop, after), left: 0 });
@@ -649,7 +650,7 @@ export function PipelineTab({
         <Text key="h" bold color="cyan">answer {sel.id}</Text>,
         <Text key="d" dimColor wrap="truncate-end">the same stage goes on with your answer, in its session if it still runs</Text>,
         <Text key="s"> </Text>,
-        ...lineRows((sel.message ?? "").split("\n").map((l) => ({ text: `  ${l}` })), contentW, Math.max(1, contentH - 5)),
+        ...lineRows(markdownLines(sel.message ?? "", "  ", contentW), contentW, Math.max(1, contentH - 5)),
         <Text key="s2"> </Text>,
         <Box key="in"><Text>answer › </Text><TextInput key={`in${pasted}`} value={input} onChange={setInput} onSubmit={(v) => { if (!v.trim()) return; setSub({ kind: "list" }); act(answerTask(sel.id, v)); }} /></Box>,
       ];
@@ -729,7 +730,7 @@ export function PipelineTab({
 
 /** Lines, wrapped to `width`, at most `max` rows; each row drawn as its line says. */
 function lineRows(lines: Line[], width: number, max: number, key = "l"): ReactElement[] {
-  return layoutRows(lines.map((l) => l.text), width, true).slice(0, Math.max(0, max)).map((r, i) => {
+  return layoutRows(lines.map((l) => l.text), width, true, lines.map((l) => l.hang)).slice(0, Math.max(0, max)).map((r, i) => {
     const l = lines[r.line]!;
     return <Text key={`${key}${i}`} color={l.color} bold={l.bold} dimColor={l.dim} wrap="truncate-end">{r.text || " "}</Text>;
   });
@@ -745,7 +746,8 @@ function summaryLines(t: Task, p: Pipeline | null, runnerOn: boolean, width: num
   const stage = p?.stages[t.stage];
   if (ask) {
     out.push({ text: ask.title, color: ask.color, bold: true });
-    for (const l of ask.body) out.push({ text: `  ${l}` });
+    if (ask.md) out.push(...markdownLines(ask.body.join("\n"), "  ", width));
+    else for (const l of ask.body) out.push({ text: `  ${l}` });
     out.push({ text: `  ${ask.hint}`, dim: true });
   } else {
     const s = STATUS[t.status];
@@ -774,12 +776,12 @@ function summaryLines(t: Task, p: Pipeline | null, runnerOn: boolean, width: num
   if (t.flags.length) { out.push({ text: "" }); for (const f of t.flags) out.push({ text: `⚑ ${f}`, color: "yellow" }); }
   if (t.feedback && (t.status === "running" || t.status === "queued")) {
     out.push({ text: "" }, { text: "Feedback for the next round", bold: true });
-    for (const l of t.feedback.split("\n")) out.push({ text: `  ${l}`, dim: true });
+    out.push(...markdownLines(t.feedback, "  ", width, { dim: true }));
   }
   const last = lastOutput(t);
   if (last) {
     out.push({ text: "" }, { text: `Last result · ${last.id} (round ${last.r.round}) → ${last.r.outcome}`, bold: true });
-    for (const l of last.r.summary!.split("\n")) out.push({ text: `  ${l.trimEnd()}` });
+    out.push(...markdownLines(last.r.summary!, "  ", width));
   }
   return out;
 }

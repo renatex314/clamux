@@ -229,6 +229,8 @@ The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it).
 - **History**: everything the task went through.
 - **Diff**: the changes on the task's branch (`d` opens it from anywhere).
 
+What the agents write (summaries, questions, notes) is markdown, and is drawn as such: bold, italics, headings, lists with their markers and indentation, code in its own colour, links with their address, pipe tables aligned. A line break the agent wrote stays one, and so does a line's indentation. `clamux pipeline show` draws it the same way on a terminal; piped, redirected, with `NO_COLOR` or `TERM=dumb` it prints the raw text, for copying and scripts.
+
 `↑` `↓` move in the table; `⏎` goes into the tab (`↑` `↓` choose a stage, `⏎` reads it) and `esc` comes back. In the texts, long lines wrap (`↑` `↓` `j` `k`, `space` and `PgUp`/`PgDn` scroll by screen rows); `w` turns the wrap off, then `←` `→` (`h` `l`) scroll sideways 8 columns at a time, `0` goes back to the first column and `$` to the last. In the diff, `[` `]` go to the previous/next file instead (`1`–`5` still change the tab). Keys for the task: `a` approve, `A` answer the agent's questions, `r` reject with a note, `R` retry, `t` attach to the stage's session, `x` delete; and `n` new task, `P` pipelines, `p` runner on/off. The key line shows only the ones the selected task's status takes.
 
 **Built-in pipelines**: `code-change` (implement → checks → review → approve, the default), `single-agent`, `research` and `parallel` (two agents at once, then a review). `clamux pipeline pipelines` lists what a project can use and whether each one is valid.

@@ -3,6 +3,7 @@
 import path from "node:path";
 import type { Pipeline, Stage } from "./defs.js";
 import type { StageResult, Task, TaskStatus } from "./tasks.js";
+import { renderMarkdown } from "./markdown.js";
 import { textWidth } from "./textview.js";
 
 /** Outcomes that count as a stage that went well. */
@@ -129,6 +130,14 @@ export interface Line {
   dim?: boolean;
   /** Drawn in parts instead (dim labels), when the line fits on one row: `text` is their concatenation. */
   segs?: Array<{ text: string; dim?: boolean }>;
+  /** How far its wrapped rows indent (a list item's text, a code block's gutter); else its leading spaces. */
+  hang?: number;
+}
+
+/** An agent's markdown as lines of a text view, under `indent`, each drawn as `style` says on top of its own SGR. */
+export function markdownLines(src: string, indent = "", width = 80, style: Omit<Line, "text" | "hang"> = {}): Line[] {
+  const iw = textWidth(indent);
+  return renderMarkdown(src, Math.max(10, width - iw)).map((l) => ({ ...style, text: indent + l.text, hang: l.hang + iw }));
 }
 
 const clock = (ms: number, now = Date.now()) => {
@@ -206,12 +215,12 @@ export function stageRows(t: Task, p: Pipeline | null, now = Date.now()): StageR
   return rows;
 }
 
-/** The full text of a stage: its summary, then each check with the end of its output. */
-export function stageText(t: Task, id: string): Line[] {
+/** The full text of a stage: its summary (markdown), then each check with the end of its output. */
+export function stageText(t: Task, id: string, width = 80): Line[] {
   const r = t.results[id];
   if (!r) return [{ text: `${id} has not run yet`, dim: true }];
   const out: Line[] = [{ text: `${id} (round ${r.round}) → ${r.outcome}${r.ms ? ` · ${duration(r.ms)}` : ""} · ${clock(r.at)}`, bold: true }, { text: "" }];
-  if (r.summary) for (const l of r.summary.split("\n")) out.push({ text: l });
+  if (r.summary) out.push(...markdownLines(r.summary, "", width));
   for (const c of r.checks ?? []) {
     out.push({ text: "" }, { text: `${c.ok ? "✓" : "✗"} ${c.cmd} (${(c.ms / 1000).toFixed(1)}s)`, color: c.ok ? "green" : "red" });
     for (const l of c.tail.split("\n")) if (l.trim()) out.push({ text: `  ${l}`, dim: true });
@@ -237,7 +246,7 @@ export function historyLines(t: Task, now = Date.now()): Line[] {
 }
 
 /** What the task waits on you for, if anything: the stage's question, the agent's questions, or why it stopped. */
-export function askBlock(t: Task, p: Pipeline | null): { title: string; color: string; body: string[]; hint: string } | null {
+export function askBlock(t: Task, p: Pipeline | null): { title: string; color: string; body: string[]; hint: string; md: boolean } | null {
   const stage = p?.stages[t.stage];
   const at = stage ? `"${stage.id}"` : "its stage";
   const body = (s: string | undefined) => (s ?? "").split("\n").map((l) => l.trimEnd());
@@ -245,14 +254,14 @@ export function askBlock(t: Task, p: Pipeline | null): { title: string; color: s
     const ask = stage?.type === "human" && stage.ask ? stage.ask : t.message;
     return {
       title: `◆ Waiting for you at ${at}`, color: "magenta", body: body(ask ?? "Every stage passed: approve to merge, or reject with a note."),
-      hint: "a approve · r reject with a note",
+      hint: "a approve · r reject with a note", md: true,
     };
   }
   if (t.status === "asking") {
-    return { title: `? Questions for you at ${at}`, color: "cyan", body: body(t.message), hint: `A answer (or: clamux pipeline answer ${t.id} -m "1: a  2: b") · r reject · R run the stage again` };
+    return { title: `? Questions for you at ${at}`, color: "cyan", body: body(t.message), hint: `A answer (or: clamux pipeline answer ${t.id} -m "1: a  2: b") · r reject · R run the stage again`, md: true };
   }
   if (t.status === "needs-you") {
-    return { title: `! Stopped at ${at}`, color: "red", body: body(t.message ?? "it needs you"), hint: "R retry · r reject with a note" };
+    return { title: `! Stopped at ${at}`, color: "red", body: body(t.message ?? "it needs you"), hint: "R retry · r reject with a note", md: false };
   }
   return null;
 }

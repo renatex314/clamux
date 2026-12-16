@@ -16,6 +16,7 @@ import {
   EVENTS_FILE, PIPE_DIR, RUNNER_LOG, listTasks, newTask, readRunner, readTask, validTaskId, writeRunner, writeTask, type Task,
 } from "./tasks.js";
 import { TEMPLATES } from "./templates.js";
+import { markdownRows, wantsMarkdown } from "./markdown.js";
 import { stageMark } from "./view.js";
 
 export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of agents, checks and your approval
@@ -110,15 +111,23 @@ function shortPath(file: string, project: string): string {
   return h && file.startsWith(h + path.sep) ? "~" + file.slice(h.length) : file;
 }
 
-/** A task's details, as lines of text (`clamux pipeline show`; the dashboard draws them from ./view.ts). */
-export function taskDetails(t: Task): string[] {
+/**
+ * A task's details, as lines of text (`clamux pipeline show`; the dashboard draws them from ./view.ts). With
+ * `markdown` (a terminal), what the agents wrote is drawn styled and wrapped to `width`; else it is the raw text, as
+ * it is copied and as scripts read it.
+ */
+export function taskDetails(t: Task, opts: { markdown?: boolean; width?: number } = {}): string[] {
   const p = findPipeline(t.project, t.pipeline);
   const out: string[] = [];
+  const text = (s: string) => {
+    if (opts.markdown) out.push(...markdownRows(s, Math.max(20, opts.width ?? 80), "  "));
+    else for (const l of s.split("\n")) out.push(`  ${l}`);
+  };
   const head = t.status === "asking" ? " · questions below" : t.message ? ` · ${t.message.split("\n")[0]}` : "";
   out.push(`${t.id} · ${path.basename(t.project)} · ${taskState(t)}${head}`);
   if (t.status === "asking") {
     out.push("", `questions for you (${p && !isBroken(p) ? p.stages[t.stage]?.id ?? "?" : "?"})`);
-    for (const l of (t.message ?? "").split("\n")) out.push(`  ${l}`);
+    text(t.message ?? "");
     out.push(`  → clamux pipeline answer ${t.id} -m "1: a  2: b"`);
   }
   const defs = p && !isBroken(p) ? p.inputs : {};
@@ -143,9 +152,9 @@ export function taskDetails(t: Task): string[] {
   for (const [id, res] of Object.entries(t.results)) {
     if (!res.summary) continue;
     out.push("", `${id} (round ${res.round}) → ${res.outcome}`);
-    for (const l of res.summary.split("\n")) out.push(`  ${l}`);
+    text(res.summary);
   }
-  if (t.feedback) { out.push("", "feedback for the next round"); for (const l of t.feedback.split("\n").slice(0, 12)) out.push(`  ${l}`); }
+  if (t.feedback) { out.push("", "feedback for the next round"); text(t.feedback.split("\n").slice(0, 12).join("\n")); }
   if (t.status !== "asking" && t.message && t.message.includes("\n")) { out.push("", "why it stopped"); for (const l of t.message.split("\n")) out.push(`  ${l}`); }
   out.push("", "history");
   for (const e of t.history.slice(-14)) out.push(`  ${new Date(e.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${e.stage ? `${e.stage} ` : ""}${e.text}`);
@@ -357,7 +366,8 @@ export async function runPipeline(argv: string[]): Promise<void> {
     }
     case "show": {
       const t = readTask(rest[0] ?? die("usage: clamux pipeline show <id>")) ?? die(`no task '${rest[0]}'`);
-      return void taskDetails(t).forEach((l) => console.log(l));
+      const markdown = wantsMarkdown(process.stdout);
+      return void taskDetails(t, { markdown, width: process.stdout.columns }).forEach((l) => console.log(l));
     }
     case "diff": {
       const t = readTask(rest[0] ?? die("usage: clamux pipeline diff <id>")) ?? die(`no task '${rest[0]}'`);
