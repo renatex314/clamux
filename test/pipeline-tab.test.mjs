@@ -85,13 +85,20 @@ describe("pipeline tab: task details", () => {
       history: [{ t: now, stage: "impl", text: "ÚLTIMO-EVENTO" }], sessions: {}, flags: [], cost: 0, costs: {}, denials: {},
       createdAt: now, updatedAt: now,
     }));
-    const env = { ...process.env, HOME: tmp, USERPROFILE: tmp, TERM: "xterm-256color" };
-    for (const k of ["CLAMUX_HOME", "CLAMUX_NAME", "CLAMUX_ID", "CLAMUX_NOTIFY", "CLAUDECODE"]) delete env[k];
+    // Nothing of a parent session gets in: CLAUDE_CONFIG_DIR would point the dashboard's usage views at the real
+    // Claude Code data, and the CLAMUX_* at the real clamux.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|CLAMUX|ANTHROPIC)/i.test(k)));
+    Object.assign(env, { HOME: tmp, USERPROFILE: tmp, TERM: "xterm-256color" });
     xt = new Terminal({ cols: COLS, rows: ROWS, allowProposedApi: true });
     term = pty.spawn(process.execPath, [cli], { env, cols: COLS, rows: ROWS, cwd: project, name: "xterm-256color" });
     term.onData((d) => xt.write(d));
-    await sleep(800);
-    await press("\x1b[Z"); // shift-tab: from sessions back to the last tab, pipeline
+    // Tab until the pipeline tab is up (a busy machine may still be drawing the first screen when a key comes).
+    await waitFor((s) => s.includes("sessions"), "the dashboard");
+    for (let i = 0; i < 8 && !/runner:/.test(text()); i++) {
+      await press("\t");
+      if (/runner:/.test(text())) break;
+      await sleep(300);
+    }
     await waitFor((s) => s.includes("runner:") && s.includes("t1"), "the pipeline tab with the task");
     await press("\r");
     await waitFor((s) => s.includes("w wrap"), "the details");
