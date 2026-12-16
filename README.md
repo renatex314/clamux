@@ -269,7 +269,7 @@ stages:
 
 How a task moves:
 
-- Every agent stage ends its reply with a JSON block; the runner asks again once if it is missing. An outcome of `done`, `pass`, `ok` or `approve` goes on to the next stage. Anything else follows the stage's `goto` with that outcome, and the reason (failed check output, the reviewer's summary, your note) reaches the next agent as `{{feedback}}`.
+- Every agent stage ends its reply with a JSON block; the runner asks again once if it is missing. A turn that ends while background agents the agent started are still running is not the end: the runner waits (within the stage's `timeout`) for the agent to pick up again when they report back. An outcome of `done`, `pass`, `ok` or `approve` goes on to the next stage. Anything else follows the stage's `goto` with that outcome, and the reason (failed check output, the reviewer's summary, your note) reaches the next agent as `{{feedback}}`.
 - Every `goto` needs a `max`. When it is used up, or an outcome has no `goto`, the task stops as `needs-you`: `retry` runs the stage again, `reject` sends it back or ends it.
 - A `parallel` stage runs its agent stages at the same time, in the same worktree.
 - Prompts can use the task's inputs and `{{task}}`, `{{branch}}`, `{{base}}`, `{{round}}`, `{{feedback}}`, `{{changes}}` (files changed so far) and `{{previous.<stage>}}` (that stage's summary). `{{#x}}...{{/x}}` is kept only when `x` is set.

@@ -90,6 +90,7 @@ function pipelineReply(prompt) {
   return "Here is my result.\n```json\n" + JSON.stringify(json) + "\n```";
 }
 let lastStage = "";
+const backgroundDone = new Set();
 const counts = {};
 
 const prompts = process.env.FAKE_BRACKETED === "1" ? bracketedPrompts() : readline.createInterface({ input: process.stdin });
@@ -111,6 +112,23 @@ for await (const line of prompts) {
     fs.writeFileSync(to[1], "# Handoff\n\n## Goal\nfinish the fake task\n\n## Next\n- write the tests\n");
   }
   log("user", line);
+  // $HOME/fake-pipeline/<stage>.background (milliseconds): the first turn of that stage starts a background agent
+  // the hook does not see, ends without the JSON block while Claude Code shows it running, and goes on when it is done.
+  const bgStage = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(line)?.[1];
+  const bgFile = bgStage && path.join(process.env.HOME ?? ".", "fake-pipeline", `${bgStage}.background`);
+  if (bgFile && !backgroundDone.has(bgStage) && fs.existsSync(bgFile)) {
+    backgroundDone.add(bgStage);
+    const text = "I started a background agent for the audit; I will go on when it reports back.";
+    log("assistant", [{ type: "text", text }]);
+    console.log(text);
+    hook("Stop");
+    console.log("\u273b Waiting for 1 background agent to finish");
+    console.log("\u25ef general-purpose  Writing the audit report");
+    await sleep(Number(fs.readFileSync(bgFile, "utf8")) || 3000);
+    process.stdout.write("\x1b[2J\x1b[H");
+    console.log("background agent finished");
+    log("user", "<task-notification>\n<task-id>ag1</task-id>\n<status>completed</status>\n</task-notification>");
+  }
   hook("PreToolUse");
   log("assistant", [{ type: "text", text: "thinking out loud" }, { type: "tool_use", name: "Bash" }]);
   log("user", [{ type: "tool_result", content: "ok" }]);
