@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { useEffect, useState, type ReactElement } from "react";
-import { Box, Text, useInput } from "ink";
+import { Box, Text, useInput, usePaste } from "ink";
 import TextInput from "ink-text-input";
 import { capturePane, liveSessions } from "../sessions.js";
 import { fmtUsd } from "../usage/format.js";
@@ -81,6 +81,9 @@ export function PipelineTab({
   const [sub, setSubState] = useState<Sub>({ kind: "list" });
   const [input, setInput] = useState("");
   const [working, setWorking] = useState(false);
+  // Bumped by a paste: the TextInput is drawn again so its cursor goes to the end of what was pasted (it keeps its
+  // own cursor and leaves it where it was when the value changes from outside).
+  const [pasted, setPasted] = useState(0);
   const setSub = (s: Sub) => {
     setSubState(s);
     onBusy(s.kind === "reject" || s.kind === "new" || s.kind === "confirm-rm");
@@ -142,6 +145,23 @@ export function PipelineTab({
     setSub({ kind: "list" });
     say(`queued ${r.task.id} (${p.name})${readRunner() ? "" : " · the runner is off: p starts it"}`);
   };
+
+  // A paste goes to the field being typed in, on one line (a newline would end it), and nowhere else: while this tab
+  // is up the dashboard's own paste (into the selected session) is off. With no field open it does nothing, which
+  // also keeps a pasted text from being read as keys.
+  usePaste((text) => {
+    if (working) return;
+    const flat1 = text.replace(/\r\n|\r|\n/g, " ").replace(/\t/g, " ");
+    if (sub.kind === "reject") { setInput((v) => v + flat1); return setPasted((n) => n + 1); }
+    if (sub.kind === "new") {
+      const f = formFields(sub)[sub.field];
+      if (!f || f.type === "choice") return;
+      const v = input + flat1;
+      setInput(v);
+      setSub({ ...sub, values: { ...sub.values, [f.key]: v } });
+      setPasted((n) => n + 1);
+    }
+  }, { isActive: active });
 
   useInput((ch, key) => {
     if (working) return;
@@ -334,6 +354,7 @@ export function PipelineTab({
               <Text bold={on}>{label}</Text>
               {on ? (
                 <TextInput
+                  key={`in${pasted}`}
                   value={input}
                   onChange={(v) => { setInput(v); setSub({ ...sub, values: { ...sub.values, [f.key]: v } }); }}
                   onSubmit={() => (sub.field === fields.length - 1 ? submitNew(sub) : (setSub({ ...sub, field: sub.field + 1 }), setInput(fields[sub.field + 1]!.type === "choice" ? "" : (sub.values[fields[sub.field + 1]!.key] ?? ""))))}
@@ -388,7 +409,7 @@ export function PipelineTab({
               <Text bold color="red">reject {sel.id}</Text>
               <Text dimColor wrap="truncate-end">{sub.discard ? "discard: delete its branch and worktree; the task ends as rejected" : "requeue: your note goes to the agent, on the same branch"}</Text>
               <Text> </Text>
-              <Box><Text>note › </Text><TextInput value={input} onChange={setInput} onSubmit={(v) => { setSub({ kind: "list" }); act(rejectTask(sel.id, v.trim(), sub.discard)); }} /></Box>
+              <Box><Text>note › </Text><TextInput key={`in${pasted}`} value={input} onChange={setInput} onSubmit={(v) => { setSub({ kind: "list" }); act(rejectTask(sel.id, v.trim(), sub.discard)); }} /></Box>
               <Text> </Text>
               <Text dimColor>Tab: {sub.discard ? "requeue instead" : "discard instead"}</Text>
             </>
