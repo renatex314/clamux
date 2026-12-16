@@ -11,11 +11,12 @@ import { diffText } from "./git.js";
 import { answerTask, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
 import { queueTask, startRunner, stopRunner, taskAccounts, taskDetails, taskState } from "./cli.js";
 import { FINISHED, listTasks, readRunner, type Task } from "./tasks.js";
+import { cropLine, layoutRows, maxWidth, moveView, textWidth, topAfterToggle, type Row } from "./textview.js";
 
 type Sub =
   | { kind: "list" }
-  | { kind: "detail"; top: number }
-  | { kind: "diff"; lines: string[]; top: number; file: number }
+  | { kind: "detail"; top: number; left: number }
+  | { kind: "diff"; lines: string[]; top: number; left: number; file: number }
   | { kind: "reject"; discard: boolean }
   | { kind: "answer" }
   | { kind: "confirm-rm" }
@@ -84,6 +85,8 @@ export function PipelineTab({
   const [sub, setSubState] = useState<Sub>({ kind: "list" });
   const [input, setInput] = useState("");
   const [working, setWorking] = useState(false);
+  // Long lines wrap in the details and the diff; w turns that off, and then ←→ scroll sideways.
+  const [wrap, setWrap] = useState(true);
   const setSub = (s: Sub) => {
     setSubState(s);
     onBusy(s.kind === "reject" || s.kind === "answer" || s.kind === "new" || s.kind === "confirm-rm");
@@ -162,6 +165,37 @@ export function PipelineTab({
     say(`queued ${r.task.id} (${p.name}${r.task.account !== "default" ? ` · account ${r.task.account}` : ""})${readRunner() ? "" : " · the runner is off: p starts it"}`);
   };
 
+  // The scrollable text views (details, diff). Their size is the pane's inside: border and padding take 2 columns a
+  // side. Without wrap a column each side is kept for the ‹ › that say a line goes on past the edge.
+  const footerH = 1;
+  const bodyH = Math.max(3, height - footerH);
+  const full = sub.kind === "detail";
+  const leftW = Math.min(width >= 140 ? 60 : 50, Math.max(34, Math.floor(width * 0.4)));
+  const viewW = (paneW: number) => Math.max(1, wrap ? paneW : paneW - 2);
+  // Only the screens that show the details read them (and the live session's screen).
+  const showsDetail = sub.kind === "list" || sub.kind === "detail" || sub.kind === "reject" || sub.kind === "confirm-rm";
+  const detailLines = sel && showsDetail ? taskDetails(sel) : [];
+  const liveName = sel && showsDetail && sel.status === "running" ? [...Object.values(sel.sessions)].reverse().find((n) => liveSessions().has(n)) : undefined;
+  const peek = liveName ? capturePane(liveName).split("\n").map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-4) : [];
+  const detailPaneW = (full ? width : width - leftW) - 4;
+  const detailW = viewW(detailPaneW);
+  const detailRows = layoutRows(detailLines, detailW, wrap);
+  const detailPage = Math.max(1, bodyH - 2 - (peek.length ? peek.length + 2 : 0));
+  const diffW = viewW(width - 4);
+  const diffRows = sub.kind === "diff" ? layoutRows(sub.lines, diffW, wrap) : [];
+  const diffPage = Math.max(1, bodyH - 3);
+  /** ←→ (h/l) while the lines wrap: nothing to scroll sideways, so say how. */
+  const sideways = (ch: string, key: { leftArrow: boolean; rightArrow: boolean }) =>
+    wrap && (key.leftArrow || key.rightArrow || ch === "h" || ch === "l");
+  /** The top row that keeps the same line in view once the wrap changes, and the change itself. */
+  const toggleWrap = (lines: string[], rows: Row[], top: number, paneW: number) => {
+    const next = !wrap;
+    const after = layoutRows(lines, Math.max(1, next ? paneW : paneW - 2), next);
+    setWrap(next);
+    say(next ? "wrap on" : "wrap off · ←→ scroll sideways");
+    return topAfterToggle(rows, top, after);
+  };
+
   useInput((ch, key) => {
     if (working) return;
     if (sub.kind === "new") {
@@ -208,15 +242,15 @@ export function PipelineTab({
       return setSub({ kind: "list" });
     }
     if (sub.kind === "diff") {
-      const page = Math.max(1, height - 4);
-      const max = Math.max(0, sub.lines.length - page);
       if (key.escape || ch === "q") return setSub({ kind: "list" });
-      if (key.downArrow || ch === "j") return setSub({ ...sub, top: Math.min(max, sub.top + 1) });
-      if (key.upArrow || ch === "k") return setSub({ ...sub, top: Math.max(0, sub.top - 1) });
-      if (key.pageDown || ch === " " || ch === "J") return setSub({ ...sub, top: Math.min(max, sub.top + page) });
-      if (key.pageUp || ch === "K") return setSub({ ...sub, top: Math.max(0, sub.top - page) });
-      const starts = sub.lines.map((l, i) => (l.startsWith("diff --git") ? i : -1)).filter((i) => i >= 0);
+      if (ch === "w") return setSub({ ...sub, top: toggleWrap(sub.lines, diffRows, sub.top, width - 4), left: 0 });
+      const moved = moveView(sub, ch, key, { rows: diffRows.length, page: diffPage, wrap, cols: maxWidth(sub.lines), width: diffW });
+      if (moved) return setSub({ ...sub, ...moved });
+      if (sideways(ch, key)) return say("the lines wrap: w turns that off to scroll sideways");
       if (ch === "]" || ch === "[") {
+        // Files start at "diff --git" lines; jump to the row where the next (or previous) one starts.
+        const max = Math.max(0, diffRows.length - diffPage);
+        const starts = diffRows.map((r, i) => (i === 0 || diffRows[i - 1]!.line !== r.line) && sub.lines[r.line]!.startsWith("diff --git") ? i : -1).filter((i) => i >= 0);
         const next = ch === "]" ? starts.find((i) => i > sub.top) : [...starts].reverse().find((i) => i < sub.top);
         if (next !== undefined) return setSub({ ...sub, top: Math.min(max, next) });
       }
@@ -231,15 +265,15 @@ export function PipelineTab({
     }
     if (sub.kind === "detail") {
       if (key.escape || key.return || ch === "q") return setSub({ kind: "list" });
-      if (key.downArrow || ch === "j") return setSub({ ...sub, top: sub.top + 1 });
-      if (key.upArrow || ch === "k") return setSub({ ...sub, top: Math.max(0, sub.top - 1) });
-      if (key.pageDown) return setSub({ ...sub, top: sub.top + height - 4 });
-      if (key.pageUp) return setSub({ ...sub, top: Math.max(0, sub.top - height + 4) });
+      if (ch === "w") return setSub({ ...sub, top: toggleWrap(detailLines, detailRows, sub.top, detailPaneW), left: 0 });
+      const moved = moveView(sub, ch, key, { rows: detailRows.length, page: detailPage, wrap, cols: maxWidth(detailLines), width: detailW });
+      if (moved) return setSub({ ...sub, ...moved });
+      if (sideways(ch, key)) return say("the lines wrap: w turns that off to scroll sideways");
     }
     // The list (and the keys that also work from the full-screen details).
     if (key.upArrow && sub.kind === "list") return setSelId(flat[Math.max(0, idx - 1)]?.id ?? null);
     if (key.downArrow && sub.kind === "list") return setSelId(flat[Math.min(flat.length - 1, idx + 1)]?.id ?? null);
-    if (key.return && sel) return setSub({ kind: "detail", top: 0 });
+    if (key.return && sel) return setSub({ kind: "detail", top: 0, left: 0 });
     if (ch === "n") return openNew();
     if (ch === "P") return setSub({ kind: "pipelines", sel: 0 });
     if (ch === "p") {
@@ -271,23 +305,21 @@ export function PipelineTab({
       if (!sel.baseCommit || !sel.worktree || !fs.existsSync(sel.worktree)) return say(`'${sel.id}' has no worktree (yet, or anymore)`);
       setWorking(true);
       void diffText(sel.worktree, sel.baseCommit).then(
-        (text) => setSub({ kind: "diff", lines: text ? text.split("\n") : ["(no changes yet)"], top: 0, file: 0 }),
+        (text) => setSub({ kind: "diff", lines: text ? text.split("\n") : ["(no changes yet)"], top: 0, left: 0, file: 0 }),
         (e) => say(String(e)),
       ).finally(() => setWorking(false));
     }
   }, { isActive: active });
 
-  const footerH = 1;
-  const bodyH = Math.max(3, height - footerH);
   const keysLine = (() => {
     switch (sub.kind) {
       case "new": return "↑↓/Tab field  ←→ pipeline/account  type to edit  ⏎ next (on the last field: queue it)  esc cancel";
       case "reject": return "type your note  Tab requeue/discard  ⏎ send  esc cancel";
       case "answer": return "type your answer (e.g. 1: a  2: b)  ⏎ send  esc cancel";
       case "confirm-rm": return `delete ${sel?.id ?? "?"}, its sessions, branch and worktree? y yes, any other key no`;
-      case "diff": return "↑↓ j/k scroll  space/PgDn page  [ ] previous/next file  esc back";
+      case "diff": return "↑↓ j/k scroll  ←→ scroll  w wrap  space/PgDn page  [ ] previous/next file  esc back";
       case "pipelines": return "↑↓ choose  esc back  ·  edit the YAML files, then: clamux pipeline check  ·  clamux pipeline init <template> to start one";
-      case "detail": return "↑↓ scroll  a approve  A answer  r reject  R retry  t attach  d diff  ⏎/esc back";
+      case "detail": return `${wrap ? "" : `col ${sub.left + 1}/${Math.max(1, maxWidth(detailLines))} · `}↑↓ scroll  ←→ scroll  w wrap  a approve  A answer  r reject  R retry  t attach  d diff  ⏎/esc back`;
       default: return "↑↓ move  ⏎ details  a approve  A answer  r reject  R retry  t attach  d diff  n new task  P pipelines  p runner on/off  x delete  ⇥ tabs  q quit";
     }
   })();
@@ -296,8 +328,8 @@ export function PipelineTab({
   if (sub.kind === "diff") {
     body = (
       <Box flexDirection="column" width={width} height={bodyH} borderStyle="round" borderColor="gray" paddingX={1} overflow="hidden">
-        <Text bold wrap="truncate-end">{sel?.id} · diff against {sel?.base} ({sub.lines.filter((l) => l.startsWith("diff --git")).length} files) · line {sub.top + 1}/{sub.lines.length}</Text>
-        {sub.lines.slice(sub.top, sub.top + bodyH - 3).map((l, i) => <Text key={i} color={lineColor(l)} wrap="truncate-end">{l || " "}</Text>)}
+        <Text bold wrap="truncate-end">{sel?.id} · diff against {sel?.base} ({sub.lines.filter((l) => l.startsWith("diff --git")).length} files) · line {(diffRows[Math.min(sub.top, Math.max(0, diffRows.length - diffPage))]?.line ?? 0) + 1}/{sub.lines.length}{wrap ? "" : ` · col ${sub.left + 1}/${Math.max(1, maxWidth(sub.lines))}`}</Text>
+        {viewRows(diffRows, sub.top, diffPage, sub.left, diffW, wrap, (r) => ({ color: lineColor(sub.lines[r.line] ?? "") }))}
       </Box>
     );
   } else if (sub.kind === "pipelines") {
@@ -323,12 +355,12 @@ export function PipelineTab({
           {cur && (isBroken(cur) ? (
             <>
               <Text bold wrap="truncate-end">{cur.name} · {cur.source}</Text>
-              {cur.errors.map((e, i) => <Text key={i} color="red" wrap="truncate-end">✗ {e}</Text>)}
+              {cur.errors.map((e, i) => <Text key={i} color="red" wrap="wrap">✗ {e}</Text>)}
             </>
           ) : (
             <>
               <Text bold wrap="truncate-end">{cur.name} · {cur.source}</Text>
-              {cur.description ? <Text dimColor wrap="truncate-end">{cur.description}</Text> : null}
+              {cur.description ? <Text dimColor wrap="wrap">{cur.description}</Text> : null}
               <Text> </Text>
               <Text wrap="truncate-end">inputs     {Object.entries(cur.inputs).map(([k, d]) => `${k} ${d.type}${d.required ? "*" : ""}`).join(" · ") || "none"}</Text>
               <Text wrap="truncate-end">workspace  {cur.workspace === "worktree" ? `worktree and branch pipeline/<task> from ${cur.base ?? "the current branch"}` : "the project folder"}</Text>
@@ -404,12 +436,8 @@ export function PipelineTab({
   } else if (!flat.length) {
     body = <Empty width={width} height={bodyH} runner={!!runner} />;
   } else {
-    const leftW = Math.min(width >= 140 ? 60 : 50, Math.max(34, Math.floor(width * 0.4)));
-    const detail = sel ? taskDetails(sel) : [];
-    const liveName = sel && sel.status === "running" ? [...Object.values(sel.sessions)].reverse().find((n) => liveSessions().has(n)) : undefined;
-    const peek = liveName ? capturePane(liveName).split("\n").map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-4) : [];
     const top = sub.kind === "detail" ? sub.top : 0;
-    const full = sub.kind === "detail";
+    const left = sub.kind === "detail" ? sub.left : 0;
     const rows: ReactElement[] = [];
     rows.push(<Text key="runner" dimColor wrap="truncate-end">runner: {runner ? <Text color="green">on · {runner.parallel} parallel</Text> : <Text color="yellow">off (p starts it)</Text>}</Text>);
     for (const g of groups) {
@@ -455,10 +483,7 @@ export function PipelineTab({
             </>
           ) : (
             <>
-              {detail.slice(top, top + bodyH - 2 - (peek.length ? peek.length + 2 : 0)).map((l, i) => {
-                const c = detailColor(l);
-                return <Text key={i} color={c.color} dimColor={c.dim} bold={c.bold} wrap="truncate-end">{l || " "}</Text>;
-              })}
+              {viewRows(detailRows, top, detailPage, left, detailW, wrap, (r) => detailColor(detailLines[r.line] ?? ""))}
               {peek.length > 0 && (
                 <>
                   <Text color="yellow" wrap="truncate-end">live · {liveName}</Text>
@@ -478,6 +503,29 @@ export function PipelineTab({
       <Text dimColor wrap="truncate-end">{working ? "working..." : keysLine}</Text>
     </Box>
   );
+}
+
+/**
+ * The visible rows of a text view. With wrap they are whole rows; without, each is cut to the window and has a ‹ when
+ * there is more to its left and a › when it goes on past the right edge (the indicator column of each side).
+ */
+function viewRows(
+  rows: Row[], top: number, page: number, left: number, width: number, wrap: boolean,
+  style: (r: Row) => { color?: string; dim?: boolean; bold?: boolean },
+): ReactElement[] {
+  const first = Math.max(0, Math.min(top, rows.length - page));
+  return rows.slice(first, first + page).map((r, i) => {
+    const c = style(r);
+    if (wrap) return <Text key={i} color={c.color} dimColor={c.dim} bold={c.bold} wrap="truncate-end">{r.text || " "}</Text>;
+    const w = textWidth(r.text);
+    return (
+      <Text key={i} wrap="truncate-end">
+        <Text dimColor>{left > 0 && w > 0 ? "‹" : " "}</Text>
+        <Text color={c.color} dimColor={c.dim} bold={c.bold}>{cropLine(r.text, left, width) || " "}</Text>
+        {w > left + width ? <Text dimColor>›</Text> : null}
+      </Text>
+    );
+  });
 }
 
 function Empty({ width, height, runner }: { width: number; height: number; runner: boolean }) {

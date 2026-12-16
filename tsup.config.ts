@@ -9,6 +9,8 @@ export default defineConfig({
     "remote/noise": "src/remote/noise/index.ts",
     // Usage metrics internals, for the tests (the CLI loads them lazily).
     usage: "src/usage/index.ts",
+    // The pipeline tab's text view (wrap and sideways scroll), for the tests.
+    "pipeline-text": "src/pipeline/textview.ts",
   },
   format: ["esm"],
   target: "node20",
