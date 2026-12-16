@@ -74,7 +74,7 @@ describe("clamux pipeline", () => {
 
   after(async () => {
     await clamux("pipeline", "stop").catch(() => {});
-    for (const id of ["t1", "t2", "t3", "t4", "t5"]) await clamux("pipeline", "rm", id).catch(() => {});
+    for (const id of ["t1", "t2", "t3", "t4", "t5", "t6", "t7"]) await clamux("pipeline", "rm", id).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -156,6 +156,38 @@ describe("clamux pipeline", () => {
     const t = task("t4");
     assert.equal(t.status, "awaiting", t.message);
     assert.equal(t.results.implement.summary, "second try");
+  });
+
+  test("a turn that ends with a background agent still running is waited for, not asked for the JSON", async () => {
+    const one = (name, extra = "") => fs.writeFileSync(path.join(proj, `.clamux/pipelines/${name}.yaml`),
+      `name: ${name}\ninputs:\n  goal: { type: text, required: true }\nstages:\n  - id: audit\n    type: agent\n${extra}    prompt: "Audit {{goal}}"\n`);
+    one("bg");
+    one("bgslow", "    timeout: 5s\n");
+    setFake({ "audit.background": "8000", "audit.jsonl": '{"status":"done","summary":"audit written"}\n' });
+    await clamux("pipeline", "new", "t6", "-p", "bg", "--dir", proj, "--goal", "the code");
+    await clamux("pipeline", "run", "--until-idle");
+    let t = task("t6");
+    assert.equal(t.status, "awaiting", t.message);
+    assert.equal(t.results.audit.summary, "audit written");
+    const history = t.history.map((e) => e.text).join("\n");
+    assert.match(history, /the turn ended with 1 background agent still running; waiting/);
+    assert.doesNotMatch(history, /no JSON block/);
+    assert.doesNotMatch(prompts().slice(prompts().indexOf("task=t6")), /did not end with/);
+    await clamux("pipeline", "rm", "t6");
+
+    // The stage's timeout still holds, and says what it was waiting for.
+    setFake({ "audit.background": "12000" });
+    await clamux("pipeline", "new", "t7", "-p", "bgslow", "--dir", proj, "--goal", "the code");
+    await clamux("pipeline", "run", "--until-idle");
+    t = task("t7");
+    assert.equal(t.status, "needs-you");
+    assert.match(t.message, /still waiting for 1 background agent/);
+    assert.doesNotMatch(prompts().slice(prompts().indexOf("task=t7")), /did not end with/);
+    // The session is kept for you to look at, and known to the task, so rm stops it.
+    assert.equal(t.sessions.audit, "t7-audit");
+    assert.match(await clamux("ls"), /t7-audit/);
+    await clamux("pipeline", "rm", "t7");
+    assert.doesNotMatch(await clamux("ls"), /t7-audit/);
   });
 
   test("a parallel stage runs its agents at the same time and commits both", async () => {

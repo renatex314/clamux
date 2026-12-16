@@ -138,7 +138,8 @@ export async function mergeInto(project: string, worktree: string, branch: strin
 export async function removeWorktree(project: string, dir: string, branch: string | undefined, deleteBranch: boolean): Promise<void> {
   if (fs.existsSync(dir)) {
     const r = await run("git", ["worktree", "remove", "--force", dir], { cwd: project });
-    if (r.code !== 0) fs.rmSync(dir, { recursive: true, force: true });
+    // On Windows a session killed a moment ago (a task stopped with its session kept) can still hold the folder.
+    if (r.code !== 0) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
   await run("git", ["worktree", "prune"], { cwd: project });
   if (deleteBranch && branch) await run("git", ["branch", "-D", branch], { cwd: project });
