@@ -184,4 +184,70 @@ describe("clamux pipeline", () => {
     assert.match(list, /✓ t +implement → checks → review → approve/);
     assert.match(list, /✓ code-change/);
   });
+
+  test("the parallel limit changes while the runner runs, without stopping a task; kick starts a queued one now", async (t) => {
+    // Each task waits in a run stage until the file "go" exists, so the slots stay taken as long as the test wants.
+    const dir = path.join(tmp, "gate");
+    fs.mkdirSync(path.join(dir, ".clamux/pipelines"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".clamux/pipelines/gate.yaml"), `name: gate
+workspace: dir
+inputs:
+  goal: { type: text }
+stages:
+  - id: wait
+    type: run
+    run: ["node -e \\"setInterval(() => { if (require('fs').existsSync('go')) process.exit(0) }, 100)\\""]
+`);
+    const ids = ["par1", "par2", "par3"];
+    t.after(async () => {
+      fs.writeFileSync(path.join(dir, "go"), "");
+      await clamux("pipeline", "stop").catch(() => {});
+      for (const id of ids) await clamux("pipeline", "rm", id).catch(() => {});
+    });
+    // An earlier test that failed can leave a task queued or running, and it would take a slot this test counts on.
+    for (const f of fs.readdirSync(path.join(tmp, ".clamux/pipeline/tasks")).filter((f) => f.endsWith(".json"))) {
+      const left = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/pipeline/tasks", f), "utf8"));
+      if (left.status === "queued" || left.status === "running") await clamux("pipeline", "rm", left.id);
+    }
+    const started = (id) => !!task(id).visits.wait;
+    const until = async (what, ok) => {
+      for (const end = Date.now() + 30_000; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) if (ok()) return;
+      assert.fail(`timed out waiting for ${what}`);
+    };
+    for (const id of ids) await clamux("pipeline", "new", id, "-p", "gate", "--dir", dir);
+    assert.match(await clamuxFails("pipeline", "parallel", "2"), /the runner is off/);
+    assert.match(await clamuxFails("pipeline", "start", "--parallel", "0"), /whole number from 1/);
+
+    await clamux("pipeline", "start", "--parallel", "1");
+    await until("par1 to start", () => started("par1"));
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(task("par2").status, "queued", "one slot: par2 waits");
+    assert.match(await clamux("pipeline", "parallel"), /^1 parallel/);
+
+    // More slots: the queue moves at once, and the running task is not restarted.
+    assert.match(await clamux("pipeline", "parallel", "2"), /parallel: 1 -> 2/);
+    await until("par2 to start", () => started("par2"));
+    assert.match(await clamux("pipeline", "status"), /· 2 parallel ·/);
+    assert.equal(task("par3").status, "queued");
+    assert.equal(task("par1").visits.wait, 1);
+
+    // start --parallel with the runner on only changes the limit.
+    assert.match(await clamux("pipeline", "start", "--parallel", "2"), /already on \(pid \d+, 2 parallel\)/);
+
+    // kick: par3 starts outside the limit.
+    assert.match(await clamuxFails("pipeline", "kick", "par1"), /not queued/);
+    assert.match(await clamux("pipeline", "kick", "par3"), /par3 starts now/);
+    await until("par3 to start", () => started("par3"));
+
+    // Fewer slots: nobody is stopped.
+    assert.match(await clamux("pipeline", "parallel", "1"), /parallel: 2 -> 1 · the 3 running keep going/);
+    await new Promise((r) => setTimeout(r, 1500));
+    for (const id of ids) assert.equal(task(id).status, "running", `${id} keeps running`);
+    for (const id of ids) assert.equal(task(id).visits.wait, 1, `${id} was not restarted`);
+    assert.match(await clamux("pipeline", "status"), /· 1 parallel ·/);
+
+    fs.writeFileSync(path.join(dir, "go"), "");
+    await until("every task to finish", () => ids.every((id) => task(id).status === "done"));
+    assert.match(fs.readFileSync(path.join(tmp, ".clamux/pipeline/runner.log"), "utf8"), /parallel: 1 -> 2/);
+  });
 });
