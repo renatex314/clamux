@@ -204,6 +204,11 @@ stages:
       await clamux("pipeline", "stop").catch(() => {});
       for (const id of ids) await clamux("pipeline", "rm", id).catch(() => {});
     });
+    // An earlier test that failed can leave a task queued or running, and it would take a slot this test counts on.
+    for (const f of fs.readdirSync(path.join(tmp, ".clamux/pipeline/tasks")).filter((f) => f.endsWith(".json"))) {
+      const left = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/pipeline/tasks", f), "utf8"));
+      if (left.status === "queued" || left.status === "running") await clamux("pipeline", "rm", left.id);
+    }
     const started = (id) => !!task(id).visits.wait;
     const until = async (what, ok) => {
       for (const end = Date.now() + 30_000; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) if (ok()) return;
