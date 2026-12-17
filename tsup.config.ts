@@ -13,6 +13,8 @@ export default defineConfig({
     "pipeline-text": "src/pipeline/textview.ts",
     // What the pipeline tab shows of a task (table columns, progress, stages), for the tests.
     "pipeline-view": "src/pipeline/view.ts",
+    // The markdown renderer of the agents' texts, for the tests.
+    "pipeline-markdown": "src/pipeline/markdown.ts",
   },
   format: ["esm"],
   target: "node20",
