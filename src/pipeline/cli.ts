@@ -377,6 +377,7 @@ export async function runPipeline(argv: string[]): Promise<void> {
       for (const p of items) {
         if (isBroken(p)) { bad++; console.log(`✗ ${p.name} (${p.source})`); p.errors.forEach((e) => console.log(`    ${e}`)); }
         else console.log(`✓ ${p.name} (${p.source}): ${stageNames(p)}`);
+        for (const w of p.warnings ?? []) console.log(`    warning: ${w}`);
       }
       if (bad) process.exit(1);
       return;

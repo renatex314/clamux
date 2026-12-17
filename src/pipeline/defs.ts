@@ -90,6 +90,8 @@ export interface Pipeline {
   /** Pause new agent stages while the 5-hour limit is projected over this percent (default 90; 0 turns it off). */
   pauseAt: number;
   stages: Stage[];
+  /** What `clamux pipeline check` warns about without failing: keys nothing reads (see `stageWarnings`). */
+  warnings?: string[];
 }
 
 /** A pipeline that failed to load, with every problem found. */
@@ -98,6 +100,69 @@ export interface Broken {
   source: string;
   scope: Pipeline["scope"];
   errors: string[];
+  warnings?: string[];
+}
+
+// The keys a stage may have, by type. Anything else is ignored by the runner, so `clamux pipeline check` warns about
+// it: a `deny:` written on the stage instead of under `permissions:` would otherwise be dropped without a word.
+const COMMON_KEYS = ["id", "type", "label", "goto"];
+const STAGE_KEYS: Record<string, string[]> = {
+  agent: [...COMMON_KEYS, "prompt", "model", "readOnly", "read-only", "outcome", "timeout", "permissions", "keepSession"],
+  run: [...COMMON_KEYS, "run", "timeout"],
+  human: [...COMMON_KEYS, "ask"],
+  parallel: [...COMMON_KEYS, "stages"],
+};
+const PERMISSION_KEYS = ["mode", "allow", "deny"];
+const GOTO_KEYS = ["on", "to", "max"];
+
+/** Letters to change, add or drop to turn `a` into `b` (for "did you mean"). */
+function distance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[b.length]!;
+}
+
+/** Why `key` is not one of `known`, with where it belongs or what it may be a typo of, when that is clear. */
+function unknownKey(where: string, key: string, known: string[], type?: string): string {
+  const base = `${where}: unknown key "${key}" (ignored)`;
+  if (type === "agent" && PERMISSION_KEYS.includes(key)) return `${base}: it goes under permissions:, e.g. permissions: { ${key}: ... }`;
+  if (type) {
+    const other = Object.keys(STAGE_KEYS).find((t) => t !== type && STAGE_KEYS[t]!.includes(key));
+    if (other) return `${base}: it is for ${other} stages, and this is a${type === "agent" ? "n" : ""} ${type} stage`;
+  }
+  const near = known.filter((k) => distance(key.toLowerCase(), k.toLowerCase()) <= (key.length > 4 ? 2 : 1));
+  return near.length ? `${base}: did you mean "${near[0]}"?` : base;
+}
+
+/**
+ * Keys of the stages (and of their goto and permissions) that nothing reads: mistakes the parse itself lets through.
+ * Stages too broken to parse are left to the errors.
+ */
+export function stageWarnings(stages: unknown): string[] {
+  const out: string[] = [];
+  const walk = (list: unknown[]) => list.forEach((s, i) => {
+    if (!isObj(s) || typeof s.type !== "string" || !STAGE_KEYS[s.type]) return;
+    const where = `stage "${typeof s.id === "string" && s.id ? s.id : i + 1}"`;
+    const known = STAGE_KEYS[s.type]!;
+    for (const k of Object.keys(s)) if (!known.includes(k)) out.push(unknownKey(where, k, known, s.type));
+    for (const g of Array.isArray(s.goto) ? s.goto : [s.goto]) {
+      if (isObj(g)) for (const k of Object.keys(g)) if (!GOTO_KEYS.includes(k)) out.push(unknownKey(`${where}: goto`, k, GOTO_KEYS));
+    }
+    if (s.type === "agent" && isObj(s.permissions)) {
+      for (const k of Object.keys(s.permissions)) {
+        if (!PERMISSION_KEYS.includes(k)) out.push(unknownKey(`${where}: permissions`, k, PERMISSION_KEYS));
+      }
+    }
+    if (s.type === "parallel" && Array.isArray(s.stages)) walk(s.stages);
+  });
+  if (Array.isArray(stages)) walk(stages);
+  return out;
 }
 
 /** Outcomes that move a task on to the next stage. */
@@ -250,8 +315,10 @@ export function parsePipeline(text: string, source: string, scope: Pipeline["sco
     }
   }
 
-  if (errors.length) return { name, source, scope, errors };
+  const warnings = stageWarnings(raw.stages);
+  if (errors.length) return { name, source, scope, errors, ...(warnings.length ? { warnings } : {}) };
   return {
+    ...(warnings.length ? { warnings } : {}),
     name, source, scope, inputs, workspace: workspace as Pipeline["workspace"],
     description: typeof raw.description === "string" ? raw.description.trim() : "",
     base: typeof raw.base === "string" ? raw.base : undefined,
