@@ -32,7 +32,8 @@ export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of a
   clamux pipeline run [--parallel N] [--until-idle]
                                              run the queue in this terminal, printing what happens
   clamux pipeline start [--parallel N] | stop | status
-                                             the same runner in the background
+                                             the same runner in the background; stop leaves the stage sessions
+                                             working, and the next start resumes them (no new round)
   clamux pipeline log [-f]                   what the runner did (-f: keep following)
   clamux pipeline pipelines [--dir <project>]
                                              pipelines this project can use, and whether they are valid
