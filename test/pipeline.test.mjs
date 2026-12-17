@@ -89,7 +89,7 @@ describe("clamux pipeline", () => {
 
   after(async () => {
     await clamux("pipeline", "stop").catch(() => {});
-    for (const id of ["t1", "t2", "t3", "t4", "t5", "t6"]) await clamux("pipeline", "rm", id).catch(() => {});
+    for (const id of ["t1", "t2", "t3", "t4", "t5"]) await clamux("pipeline", "rm", id).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -153,25 +153,27 @@ describe("clamux pipeline", () => {
     assert.equal(git(proj, "branch", "--list", "pipeline/t2"), "");
   });
 
-  test("a note sent to a prompt without {{feedback}} is appended in its own section; none without feedback", async () => {
+  test("a note sent to a prompt without {{feedback}} is appended in its own section; none without feedback", async (t) => {
+    // Its own id, cleaned up here: the ids t6+ belong to other tests (merged from other branches).
+    t.after(() => clamux("pipeline", "rm", "fb-auto").catch(() => {}));
     setFake({ "implement.write": "nf" });
-    await clamux("pipeline", "new", "t6", "-p", "nf", "--dir", proj, "--goal", "do the thing");
+    await clamux("pipeline", "new", "fb-auto", "-p", "nf", "--dir", proj, "--goal", "do the thing");
     await clamux("pipeline", "run", "--until-idle");
-    assert.equal(task("t6").status, "awaiting", task("t6").message);
-    let p = promptsOf("t6");
+    assert.equal(task("fb-auto").status, "awaiting", task("fb-auto").message);
+    let p = promptsOf("fb-auto");
     assert.equal(p.length, 1);
     assert.match(p[0], /Do do the thing/);
     assert.doesNotMatch(p[0], /Feedback from/); // no feedback, no section
 
-    await clamux("pipeline", "reject", "t6", "-m", "use spaces, not tabs\nand keep the header");
+    await clamux("pipeline", "reject", "fb-auto", "-m", "use spaces, not tabs\nand keep the header");
     await clamux("pipeline", "run", "--until-idle");
-    assert.equal(task("t6").status, "awaiting", task("t6").message);
-    p = promptsOf("t6");
+    assert.equal(task("fb-auto").status, "awaiting", task("fb-auto").message);
+    p = promptsOf("fb-auto");
     assert.equal(p.length, 2);
     assert.match(p[1], /Do do the thing\s+## Feedback from the previous round\s+Your reviewer \(a person\) rejected it:\s+use spaces, not tabs/);
     assert.match(p[1], /and keep the header/);
     assert.equal(p[1].split("## Feedback from the previous round").length, 2);
-    await clamux("pipeline", "rm", "t6");
+    await clamux("pipeline", "rm", "fb-auto");
   });
 
   test("a goto past its limit stops the task for you; retry runs the stage again", async () => {
