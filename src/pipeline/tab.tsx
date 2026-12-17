@@ -243,9 +243,10 @@ export function PipelineTab({
   })();
   const textLines = text ? text.lines.map((l) => l.text) : [];
   const textHangs = text ? text.lines.map((l: Line) => l.hang) : [];
+  const textLeads = text ? text.lines.map((l: Line) => l.lead) : [];
   const textWrap = text && "always" in text ? true : wrap;
   const textW = textWrap ? contentW : viewW;
-  const textRows = text ? layoutRows(textLines, textW, textWrap, textHangs) : [];
+  const textRows = text ? layoutRows(textLines, textW, textWrap, textHangs, textLeads) : [];
   const textPage = Math.max(1, contentH - (text?.header ? 1 : 0) - (view.tab === T_SUMMARY ? peekH : 0));
   /** More of the text below the page. */
   const textMore = textRows.length > Math.min(view.top, Math.max(0, textRows.length - textPage)) + textPage;
@@ -270,7 +271,7 @@ export function PipelineTab({
   /** Turns the wrap on or off, keeping the same line at the top. */
   const toggleWrap = () => {
     const next = !wrap;
-    const after = layoutRows(textLines, Math.max(1, next ? contentW : contentW - 2), next, textHangs);
+    const after = layoutRows(textLines, Math.max(1, next ? contentW : contentW - 2), next, textHangs, textLeads);
     setWrap(next);
     say(next ? "wrap on" : "wrap off · ←→ scroll sideways");
     setView({ ...view, top: topAfterToggle(textRows, textTop, after), left: 0 });
@@ -730,7 +731,8 @@ export function PipelineTab({
 
 /** Lines, wrapped to `width`, at most `max` rows; each row drawn as its line says. */
 function lineRows(lines: Line[], width: number, max: number, key = "l"): ReactElement[] {
-  return layoutRows(lines.map((l) => l.text), width, true, lines.map((l) => l.hang)).slice(0, Math.max(0, max)).map((r, i) => {
+  const rows = layoutRows(lines.map((l) => l.text), width, true, lines.map((l) => l.hang), lines.map((l) => l.lead));
+  return rows.slice(0, Math.max(0, max)).map((r, i) => {
     const l = lines[r.line]!;
     return <Text key={`${key}${i}`} color={l.color} bold={l.bold} dimColor={l.dim} wrap="truncate-end">{r.text || " "}</Text>;
   });

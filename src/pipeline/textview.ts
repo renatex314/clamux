@@ -127,9 +127,10 @@ class RowBuilder {
   text(ch: string) {
     this.cur += ch;
   }
-  end() {
+  /** Ends the row; the next one starts with `lead` (drawn in its own styles), then the styles still open. */
+  end(lead = "") {
     this.rows.push(this.active ? `${this.cur}\x1b[0m` : this.cur);
-    this.cur = this.active;
+    this.cur = lead + this.active;
   }
   finish(): string[] {
     this.rows.push(this.active ? `${this.cur}\x1b[0m` : this.cur);
@@ -141,9 +142,10 @@ class RowBuilder {
  * Wraps one line to `width` columns: at the last space that fits when there is one, else in the middle of the word.
  * The space a row breaks at is dropped; a wide character never straddles two rows. Rows after the first start with
  * the line's own indentation (when it leaves room for text), so an indented block stays one block; `hang`, when
- * given, is that indentation instead (a list item's rows line up under its text, not under its marker).
+ * given, is that indentation instead (a list item's rows line up under its text, not under its marker). `lead`,
+ * when given, is what those rows show in that indentation instead of spaces (a quote's bar), padded to `hang`.
  */
-export function wrapLine(s: string, width: number, hang?: number): string[] {
+export function wrapLine(s: string, width: number, hang?: number, lead?: string): string[] {
   const w = Math.max(1, width);
   const toks = tokens(s);
   let indent = 0;
@@ -154,13 +156,17 @@ export function wrapLine(s: string, width: number, hang?: number): string[] {
     indent++;
   }
   if (indent > w / 2) indent = 0;
+  let pad = " ".repeat(indent);
+  if (lead && indent) {
+    const lw = textWidth(lead);
+    if (lw <= indent) pad = `${lead}${" ".repeat(indent - lw)}`;
+  }
   const rows = new RowBuilder();
   let i = 0;
   let first = true;
   while (i < toks.length) {
     // How far this row goes: up to its width (at least one character, even one wider than that).
     const rowW = first ? w : w - indent;
-    if (!first) rows.text(" ".repeat(indent));
     first = false;
     let col = 0;
     let j = i;
@@ -186,7 +192,7 @@ export function wrapLine(s: string, width: number, hang?: number): string[] {
     const breaks = atSpace || lastSpace > i;
     const cutAt = atSpace ? j : breaks ? lastSpace : j;
     for (let k = i; k < cutAt; k++) emit(rows, toks[k]!);
-    rows.end();
+    rows.end(pad);
     i = breaks ? cutAt + 1 : cutAt;
   }
   return rows.finish();
@@ -219,16 +225,22 @@ export function cropLine(s: string, left: number, width: number): string {
 
 /**
  * The rows of a text, wrapped to `width` columns, or one row per line (cut later by `cropLine`). `hangs[i]`, when
- * set, is how far the wrapped rows of line i indent (see `wrapLine`).
+ * set, is how far the wrapped rows of line i indent, and `leads[i]` what they show there (see `wrapLine`).
  */
-export function layoutRows(lines: string[], width: number, wrap: boolean, hangs?: Array<number | undefined>): Row[] {
+export function layoutRows(
+  lines: string[],
+  width: number,
+  wrap: boolean,
+  hangs?: Array<number | undefined>,
+  leads?: Array<string | undefined>,
+): Row[] {
   const rows: Row[] = [];
   lines.forEach((l, line) => {
     if (!wrap) {
       rows.push({ text: l, line });
       return;
     }
-    for (const text of wrapLine(l, width, hangs?.[line])) rows.push({ text, line });
+    for (const text of wrapLine(l, width, hangs?.[line], leads?.[line])) rows.push({ text, line });
   });
   return rows;
 }

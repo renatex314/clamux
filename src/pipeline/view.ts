@@ -132,12 +132,24 @@ export interface Line {
   segs?: Array<{ text: string; dim?: boolean }>;
   /** How far its wrapped rows indent (a list item's text, a code block's gutter); else its leading spaces. */
   hang?: number;
+  /** What its wrapped rows show in that indentation instead of spaces (a quote's bar). */
+  lead?: string;
 }
 
 /** An agent's markdown as lines of a text view, under `indent`, each drawn as `style` says on top of its own SGR. */
-export function markdownLines(src: string, indent = "", width = 80, style: Omit<Line, "text" | "hang"> = {}): Line[] {
+export function markdownLines(
+  src: string,
+  indent = "",
+  width = 80,
+  style: Omit<Line, "text" | "hang" | "lead"> = {},
+): Line[] {
   const iw = textWidth(indent);
-  return renderMarkdown(src, Math.max(10, width - iw)).map((l) => ({ ...style, text: indent + l.text, hang: l.hang + iw }));
+  return renderMarkdown(src, Math.max(10, width - iw)).map((l) => ({
+    ...style,
+    text: indent + l.text,
+    hang: l.hang + iw,
+    ...(l.lead === undefined ? {} : { lead: " ".repeat(iw) + l.lead }),
+  }));
 }
 
 const clock = (ms: number, now = Date.now()) => {

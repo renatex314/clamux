@@ -116,6 +116,27 @@ describe("markdown and the wrap", () => {
     }
   });
 
+  test("a quote keeps its bar on every wrapped row, nested and inside a list too", () => {
+    const long = "uma citação comprida o bastante para quebrar em várias linhas de vinte e poucas colunas FIM";
+    for (const [src, bar] of [[`> ${long}`, "│ "], [`> > ${long}`, "│ │ "], [`- item\n\n  > ${long}`, "  │ "]]) {
+      const rows = markdownRows(src, 30, "  ").map(strip).filter((r) => r.trim() && !r.includes("item"));
+      assert.ok(rows.length > 2, rows.join("\n"));
+      for (const r of rows) {
+        assert.ok(r.startsWith(`  ${bar}`) && r[2 + bar.length] !== " ", `${JSON.stringify(src)}: "${r}"`);
+        assert.ok(textWidth(r) <= 30);
+      }
+      assert.match(rows.at(-1), /FIM$/);
+      assert.equal(rows.join(" ").replace(/[│ ]+/g, " ").trim(), long);
+    }
+    // The bar keeps its own style (dim, not italic) on the wrapped rows; the text stays italic after it.
+    const row = markdownRows(`> ${long}`, 30)[1];
+    assert.ok(row.startsWith("\x1b[2m│\x1b[22m \x1b[3m"), JSON.stringify(row));
+    // The text views wrap a rendered line the same way (Line.lead through layoutRows).
+    const [l] = renderMarkdown(`> ${long}`);
+    const rows = layoutRows([l.text], 30, true, [l.hang], [l.lead]).map((r) => strip(r.text));
+    assert.ok(rows.length > 2 && rows.every((r) => r.startsWith("│ ")), rows.join("\n"));
+  });
+
   test("a list item wraps under its text, not under its marker", () => {
     const rows = markdownRows(MD, 80, "  ").map(strip);
     const i = rows.findIndex((r) => r.startsWith("  1. primeiro"));

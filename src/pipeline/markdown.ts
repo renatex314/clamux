@@ -2,7 +2,8 @@
 // raw symbols. marked's lexer parses it (CommonMark + GFM, no dependencies); the drawing is ours, because the text
 // views of the pipeline tab wrap and scroll sideways by themselves (./textview.ts) and need lines, not a block that a
 // renderer already folded to some width. Each line keeps its styles to itself (opened and closed on it), and says how
-// far its continuation rows indent when it wraps (`hang`), so a list item or a code block stays one block.
+// far its continuation rows indent when it wraps (`hang`), so a list item or a code block stays one block; a quote's
+// rows also repeat its bar (`lead`).
 import { Lexer, type Token, type Tokens } from "marked";
 import { textWidth, wrapLine } from "./textview.js";
 
@@ -10,6 +11,8 @@ import { textWidth, wrapLine } from "./textview.js";
 export interface MdLine {
   text: string;
   hang: number;
+  /** What its wrapped rows show in that indentation instead of spaces (a quote's bar), when not only spaces. */
+  lead?: string;
 }
 
 const ESC = "\x1b[";
@@ -82,10 +85,18 @@ function inline(tokens: Token[] | undefined, base: string): string {
 
 const lines = (s: string, hang = 0): MdLine[] => s.split("\n").map((text) => ({ text, hang }));
 
-/** `ls` under a prefix: `first` on the first line, `rest` (as wide) on the others; hangs move with it. */
+/**
+ * `ls` under a prefix: `first` on the first line, `rest` (as wide) on the others; hangs move with it, and the wrapped
+ * rows of every line show `rest` too when it is more than spaces (a quote's bar).
+ */
 function prefixed(ls: MdLine[], first: string, rest: string): MdLine[] {
   const w = textWidth(first);
-  return ls.map((l, i) => ({ text: (i === 0 ? first : rest) + l.text, hang: l.hang + w }));
+  const shows = rest.trim() !== "";
+  return ls.map((l, i) => {
+    const out: MdLine = { text: (i === 0 ? first : rest) + l.text, hang: l.hang + w };
+    if (shows || l.lead !== undefined) out.lead = rest + (l.lead ?? " ".repeat(l.hang));
+    return out;
+  });
 }
 
 const BULLETS = ["•", "◦", "▪"];
@@ -205,7 +216,9 @@ export function renderMarkdown(src: string, width = 80): MdLine[] {
 /** A markdown text for a terminal `width` columns wide: rendered, under `indent`, each line wrapped with its hang. */
 export function markdownRows(src: string, width: number, indent = ""): string[] {
   const iw = textWidth(indent);
-  return renderMarkdown(src, Math.max(10, width - iw)).flatMap((l) => wrapLine(indent + l.text, width, l.hang + iw));
+  return renderMarkdown(src, Math.max(10, width - iw)).flatMap((l) =>
+    wrapLine(indent + l.text, width, l.hang + iw, l.lead === undefined ? undefined : " ".repeat(iw) + l.lead),
+  );
 }
 
 /** Whether `clamux pipeline show` draws markdown: only on a terminal, and not under NO_COLOR or TERM=dumb. */
