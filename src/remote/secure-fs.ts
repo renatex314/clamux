@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { renameRetry } from "../atomic.js";
 import { RemoteError } from "./errors.js";
 import { restrictDir } from "./windows.js";
 
@@ -53,7 +54,12 @@ export function writePrivate(file: string, data: string | Uint8Array): void {
     throw e;
   }
   fs.closeSync(fd);
-  fs.renameSync(tmp, file);
+  try {
+    renameRetry(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /**

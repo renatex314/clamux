@@ -63,8 +63,10 @@ How the tests isolate themselves (copy this for new tests):
   (`src/client.ts`) turns failures into `ClamuxError` with an `ErrorCode` (`src/errors.ts`); the CLI prints
   `clamux: <message>` and exits 1 (`src/cli.ts:57`).
 - Every path comes from `src/paths.ts` (respects `CLAMUX_HOME`). Never hard-code `~/.clamux`.
-- Files that others read concurrently are written atomically: write `<file>.<pid>.tmp`, then `rename`
-  (`src/status.ts:68`, `src/registry.ts:21`, `src/config.ts:25`). Temp names must not end in `.json`.
+- Files that others read concurrently are written atomically with `writeAtomic` (`src/atomic.ts`): it writes
+  `<file>.<pid>.tmp`, then renames it, retrying for about 1 s on EPERM/EACCES/EBUSY (Windows refuses a rename over a
+  file another process has open), and removes the temp file if it gives up. Never a bare `fs.renameSync` over a file
+  others read: use `renameRetry`. Temp names must not end in `.json`.
 - Anything heavy is imported lazily (`await import(...)`) so `clamux hook`, which runs on every agent event, stays
   fast; `tsup.config.ts` keeps chunks split for this.
 - Child processes get `childEnv()` (`src/env.ts`), which strips the parent Claude Code instance's variables.

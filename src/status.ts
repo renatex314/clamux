@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeAtomic } from "./atomic.js";
 import { STATUS_DIR } from "./paths.js";
 import { readSaved, savedNames, type Agent } from "./saved.js";
 import { readDelegations } from "./delegation.js";
@@ -121,9 +122,9 @@ export function writeStatus(name: string, fields: Partial<Status>): HookState | 
   const now = nowS();
   const next: Partial<Status> = { ...cur, ...fields, updated: now };
   if (fields.state !== undefined && fields.state !== prev) next.since = now;
-  const tmp = `${file(name)}.${process.pid}.tmp`; // not *.json, so listings never see it
-  fs.writeFileSync(tmp, JSON.stringify(next));
-  fs.renameSync(tmp, file(name));
+  // The hook and the pipeline runner can write the same status at once: on Windows the rename then fails for a
+  // moment, and writeAtomic retries it. Its temp name is not *.json, so listings never see it.
+  writeAtomic(file(name), JSON.stringify(next));
   return prev;
 }
 

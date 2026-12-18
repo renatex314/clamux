@@ -257,18 +257,20 @@ export class Runner {
     }
     await waitReady(cx, name);
     this.log(t, `session ${name}`, s.id);
+    const onWarn = (text: string) => this.log(t, text, s.id);
     let { answer, denials } = await turn(cx, name, prompt, {
       timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal,
       onDenial: (screen, n) => {
         const what = deniedAction(screen);
         this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
       },
+      onWarn,
     });
     let json = answer ? extractJson(answer) : null;
     if (!json || json[s.outcome] === undefined) {
       this.log(t, "no JSON block in the reply; asking for it", s.id);
       const again = await turn(cx, name, `[clamux pipeline] Your reply did not end with the \`\`\`json block. Reply with only that block now, with the key "${s.outcome}" and a "summary".`, {
-        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal,
+        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal, onWarn,
       });
       answer = again.answer;
       json = answer ? extractJson(answer) : null;

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeAtomic } from "./atomic.js";
 import { HOME_DIR } from "./paths.js";
 import type { Agent } from "./saved.js";
 
@@ -56,9 +57,7 @@ export function readGroups(): Record<string, Group> {
 
 export function writeGroups(groups: Record<string, Group>): void {
   fs.mkdirSync(HOME_DIR, { recursive: true });
-  const tmp = `${GROUPS}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(groups, null, 2));
-  fs.renameSync(tmp, GROUPS);
+  writeAtomic(GROUPS, JSON.stringify(groups, null, 2));
 }
 
 const UI = path.join(HOME_DIR, "ui.json");
@@ -85,7 +84,5 @@ export function writeFolded(folded: Iterable<string>): void {
   }
   ui.folded = [...new Set(folded)].filter((g) => g in groups).sort();
   fs.mkdirSync(HOME_DIR, { recursive: true });
-  const tmp = `${UI}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(ui, null, 2));
-  fs.renameSync(tmp, UI);
+  writeAtomic(UI, JSON.stringify(ui, null, 2));
 }

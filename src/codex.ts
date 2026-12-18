@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeAtomic } from "./atomic.js";
 
 export const codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "Interrupt", "SessionEnd"];
@@ -41,9 +42,7 @@ export function updateCodexHooks(command: string, remove = false, home = codexHo
   if (Object.keys(root).length === 0) fs.unlinkSync(file);
   else {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(root, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    writeAtomic(file, JSON.stringify(root, null, 2) + "\n", { mode: 0o600 });
   }
   return true;
 }
