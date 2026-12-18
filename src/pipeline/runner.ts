@@ -132,6 +132,10 @@ export class Runner {
         const msg = e instanceof Error ? e.message : String(e);
         const cur = readTask(id);
         if (!cur) return;
+        // The stage logged into our copy (a retry, a denial...): keep that, it says how it came to this.
+        const known = new Set(cur.history.map((e) => `${e.t}\0${e.text}`));
+        cur.history.push(...t.history.filter((e) => !known.has(`${e.t}\0${e.text}`)));
+        cur.history.sort((a, b) => a.t - b.t);
         needsYou(cur, `${stage.id}: ${msg}`, stage.id);
         return writeTask(cur);
       }
@@ -257,21 +261,23 @@ export class Runner {
     }
     await waitReady(cx, name);
     this.log(t, `session ${name}`, s.id);
+    const onLog = (text: string) => this.log(t, text, s.id);
     let { answer, denials } = await turn(cx, name, prompt, {
-      timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal,
+      timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal, outcome: s.outcome, onLog,
       onDenial: (screen, n) => {
         const what = deniedAction(screen);
         this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
       },
     });
-    let json = answer ? extractJson(answer) : null;
-    if (!json || json[s.outcome] === undefined) {
-      this.log(t, "no JSON block in the reply; asking for it", s.id);
+    let json = answer ? extractJson(answer, s.outcome) : null;
+    if (!json) {
+      // Once: the agent may only have forgotten the format. A second miss stops the task for you.
+      this.log(t, answer ? `the reply has no JSON with "${s.outcome}"; asking the session for it again` : "the session ended its turn without a reply; asking it for the JSON", s.id);
       const again = await turn(cx, name, `[clamux pipeline] Your reply did not end with the \`\`\`json block. Reply with only that block now, with the key "${s.outcome}" and a "summary".`, {
-        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal,
+        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal, outcome: s.outcome, onLog,
       });
       answer = again.answer;
-      json = answer ? extractJson(answer) : null;
+      json = answer ? extractJson(answer, s.outcome) : null;
       denials += again.denials;
     }
     t.denials[s.id] = (t.denials[s.id] ?? 0) + denials;
@@ -281,7 +287,10 @@ export class Runner {
       t.cost = Object.values(t.costs).reduce((a, b) => a + b, 0);
     }
     if (!s.keepSession) { await cx.kill(name).catch(() => {}); try { cx.forget(name); } catch { /* gone */ } }
-    if (!json || json[s.outcome] === undefined) throw new StageError("reply", `the agent's reply had no JSON block with "${s.outcome}"`);
+    if (!json) {
+      throw new StageError("reply", `the agent's reply had no JSON with "${s.outcome}", also after being asked again` +
+        (answer ? `; it ended with:\n${lastLines(answer, 6)}` : " (no reply)"));
+    }
     const outcome = String(json[s.outcome]);
     const summary = typeof json.summary === "string" ? json.summary : undefined;
     this.log(t, `→ ${outcome}${summary ? `: ${summary.split("\n")[0]!.slice(0, 100)}` : ""}`, s.id);
