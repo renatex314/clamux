@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { handoffPolicyFor } from "../policy.js";
 import { selfName } from "../identity.js";
+import { writeAtomic } from "../atomic.js";
 import { USAGE_DIR, selfPath } from "../paths.js";
 import { liveSessions } from "../registry.js";
 import { readSaved } from "../saved.js";
@@ -46,9 +47,7 @@ export function readSummary(): Summary | null {
 
 export function writeSummary(s: Summary): void {
   fs.mkdirSync(USAGE_DIR, { recursive: true });
-  const tmp = `${SUMMARY()}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(s));
-  fs.renameSync(tmp, SUMMARY());
+  writeAtomic(SUMMARY(), JSON.stringify(s));
 }
 
 /** Starts a background scan (at most one at a time) so "today" stays current without slowing the status line. */

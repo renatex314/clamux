@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Agent } from "./saved.js";
+import { writeAtomic } from "./atomic.js";
 import { HOME_DIR } from "./paths.js";
 
 /**
@@ -30,9 +31,7 @@ export function readAccounts(): Record<string, Account> {
 
 export function writeAccounts(accounts: Record<string, Account>): void {
   fs.mkdirSync(HOME_DIR, { recursive: true });
-  const tmp = `${ACCOUNTS}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(accounts, null, 2));
-  fs.renameSync(tmp, ACCOUNTS);
+  writeAtomic(ACCOUNTS, JSON.stringify(accounts, null, 2));
 }
 
 /** The config directory Claude Code uses when no account is chosen. */

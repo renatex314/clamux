@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeAtomic } from "../atomic.js";
 import { USAGE_DIR } from "../paths.js";
 
 /**
@@ -36,9 +37,7 @@ const MIN_GAP_MS = 60_000;
 
 function atomicWrite(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  writeAtomic(file, text);
 }
 
 function lastLine(file: string): string | null {

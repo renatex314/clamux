@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { writeAtomic } from "./atomic.js";
 import { HANDOFF_DIR } from "./paths.js";
 import { liveSessions } from "./registry.js";
 import { readSaved, updateSaved } from "./saved.js";
@@ -64,9 +65,7 @@ export function readHistory(name: string): HandoffRecord[] {
 
 function atomicWrite(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  writeAtomic(file, text);
 }
 
 /** What the new conversation is told, around the document. */

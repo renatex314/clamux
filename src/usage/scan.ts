@@ -6,6 +6,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { defaultClaudeDir, readAccounts } from "../accounts.js";
+import { writeAtomic } from "../atomic.js";
 import { USAGE_DIR } from "../paths.js";
 import { costOf, priceFor, shortModel } from "./pricing.js";
 
@@ -315,9 +316,7 @@ export function readIndex(): Index {
 
 function writeIndex(idx: Index): void {
   fs.mkdirSync(USAGE_DIR, { recursive: true });
-  const tmp = `${INDEX_FILE()}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(idx));
-  fs.renameSync(tmp, INDEX_FILE());
+  writeAtomic(INDEX_FILE(), JSON.stringify(idx));
 }
 
 /** Reads the new part of one transcript into its entry. */
@@ -419,9 +418,7 @@ export function recordAgentUsage(file: string, source: Source, name: string, gro
   try { prior = JSON.parse(fs.readFileSync(cache, "utf8")) as FileEntry; } catch { /* first turn */ }
   const e = readAgentFile(file, source, fs.statSync(file), prior);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = cache + "." + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(e));
-  fs.renameSync(tmp, cache);
+  writeAtomic(cache, JSON.stringify(e), { tmp: cache + "." + process.pid });
   const size = e.agent?.window ?? 0;
   writeLive({
     t: Date.now(), name, group, account: source.account, agent: source.agent, model: e.lastModel || source.agent,
