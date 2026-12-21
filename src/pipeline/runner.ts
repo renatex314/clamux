@@ -2,12 +2,17 @@ import { Clamux } from "../client.js";
 import { readGroups, setGroup } from "../sessions.js";
 import { limitStatus } from "../usage/limits.js";
 import { transcriptCost } from "../usage/scan.js";
-import { StageError, agentArgs, ensureTrusted, extractJson, lastLines, replyFooter, turn, waitReady } from "./agent.js";
-import { findPipeline, isBroken, isSuccess, render, type AgentStage, type Pipeline, type Stage, type Vars } from "./defs.js";
+import { StageError, agentArgs, awaitTurn, ensureTrusted, extractJson, lastLines, replyFooter, turn, turnPending, waitReady } from "./agent.js";
+import {
+  findPipeline, isBroken, isQuestion, isSuccess, stagePrompt, stageQuestions, type AgentStage, type Pipeline, type Stage, type Vars,
+} from "./defs.js";
 import {
   changes, commitAll, currentBranch, ensureWorktree, git, isRepo, mergeInto, removeWorktree, run, scopeFlags,
 } from "./git.js";
-import { FINISHED, listTasks, logEvent, readTask, removeTask, worktreeDir, writeRunner, writeTask, type Check, type StageResult, type Task } from "./tasks.js";
+import {
+  FINISHED, clearKick, listKicks, listTasks, logEvent, readControl, readTask, removeTask, taskAccount, worktreeDir, writeControl, writeRunner, writeTask,
+  type Check, type StageResult, type Task,
+} from "./tasks.js";
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((r) => {
   const t = setTimeout(r, ms);
@@ -60,27 +65,42 @@ function feedbackFrom(stage: Stage, r: StageResult): string {
 /**
  * Runs queued tasks through their pipelines, `parallel` at a time. Stopping the runner (its signal) leaves running
  * tasks as they are; their sessions keep going, and the next runner picks them up where they were.
+ *
+ * The limit can change while it runs (`clamux pipeline parallel N` writes the control file, read every cycle): a
+ * higher one takes from the queue at once, a lower one stops nothing and only takes again once below it.
+ * `clamux pipeline kick <id>` starts a queued task outside the limit (it still counts while it runs).
  */
 export class Runner {
   private cx = new Clamux();
   private active = new Map<string, Promise<void>>();
+  private parallel: number;
+  private startedAt = Date.now();
   constructor(
     private opts: { parallel: number; signal: AbortSignal; log: (task: string, stage: string, text: string) => void },
-  ) {}
+  ) {
+    this.parallel = opts.parallel;
+  }
 
   async loop(untilIdle = false): Promise<void> {
-    writeRunner({ pid: process.pid, startedAt: Date.now(), parallel: this.opts.parallel });
+    // The limit given to this runner wins over one left by an earlier runner.
+    writeControl({ parallel: this.parallel });
+    writeRunner({ pid: process.pid, startedAt: this.startedAt, parallel: this.parallel });
     try {
       while (!this.opts.signal.aborted) {
+        this.readLimit();
         const tasks = listTasks();
+        for (const id of listKicks()) {
+          clearKick(id);
+          const t = tasks.find((x) => x.id === id);
+          if (!t || t.status !== "queued" || this.active.has(id)) continue;
+          this.opts.log(id, "-", `started now, outside the ${this.parallel} parallel`);
+          this.start(id);
+        }
         // Tasks left running by a runner that stopped come first, then the queue in order.
         const next = [...tasks.filter((t) => t.status === "running"), ...tasks.filter((t) => t.status === "queued")];
         for (const t of next) {
-          if (this.active.size >= this.opts.parallel) break;
-          if (this.active.has(t.id)) continue;
-          const p = this.work(t.id).catch((e) => this.opts.log(t.id, "-", `runner error: ${e instanceof Error ? e.message : String(e)}`))
-            .finally(() => this.active.delete(t.id));
-          this.active.set(t.id, p);
+          if (this.active.size >= this.parallel) break;
+          if (!this.active.has(t.id)) this.start(t.id);
         }
         if (untilIdle && !this.active.size && !listTasks().some((t) => t.status === "queued" || t.status === "running")) break;
         await sleep(1000, this.opts.signal);
@@ -88,7 +108,24 @@ export class Runner {
       await Promise.allSettled([...this.active.values()]);
     } finally {
       writeRunner(null);
+      writeControl(null);
+      for (const id of listKicks()) clearKick(id);
     }
+  }
+
+  /** Takes a new limit from the control file, if you set one. */
+  private readLimit(): void {
+    const c = readControl();
+    if (!c || c.parallel === this.parallel) return;
+    this.opts.log("-", "-", `parallel: ${this.parallel} -> ${c.parallel}${c.parallel < this.active.size ? ` (${this.active.size} running keep going)` : ""}`);
+    this.parallel = c.parallel;
+    writeRunner({ pid: process.pid, startedAt: this.startedAt, parallel: this.parallel });
+  }
+
+  private start(id: string): void {
+    const p = this.work(id).catch((e) => this.opts.log(id, "-", `runner error: ${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => this.active.delete(id));
+    this.active.set(id, p);
   }
 
   private log(t: Task, text: string, stage?: string): void {
@@ -132,6 +169,13 @@ export class Runner {
         const msg = e instanceof Error ? e.message : String(e);
         const cur = readTask(id);
         if (!cur) return;
+        // The session the stage started (kept after a timeout, so you can look at it) must stay known to the task:
+        // cancel, retry and rm stop sessions by that list.
+        cur.sessions = { ...cur.sessions, ...t.sessions };
+        // The stage logged into our copy (a retry, a denial...): keep that, it says how it came to this.
+        const known = new Set(cur.history.map((e) => `${e.t}\0${e.text}`));
+        cur.history.push(...t.history.filter((e) => !known.has(`${e.t}\0${e.text}`)));
+        cur.history.sort((a, b) => a.t - b.t);
         needsYou(cur, `${stage.id}: ${msg}`, stage.id);
         return writeTask(cur);
       }
@@ -149,7 +193,7 @@ export class Runner {
   private async prepare(t: Task, p: Pipeline): Promise<void> {
     if (p.workspace === "dir") {
       t.worktree = t.project;
-      ensureTrusted(t.project, p.account);
+      ensureTrusted(t.project, taskAccount(t, p.account));
       return;
     }
     if (!(await isRepo(t.project))) throw new Error(`${t.project} is not a git repository (worktree pipelines need one)`);
@@ -159,11 +203,51 @@ export class Runner {
     t.branch ??= `pipeline/${t.id}`;
     t.worktree ??= worktreeDir(t.id);
     await ensureWorktree(t.project, t.worktree, t.branch, t.baseCommit);
-    ensureTrusted(t.worktree, p.account);
+    ensureTrusted(t.worktree, taskAccount(t, p.account));
+  }
+
+  /**
+   * The round of this stage's turns a stopped runner left in progress, when one can be resumed: its result is kept,
+   * or its session still works on it (or finished and was not read). Turns that cannot be resumed are dropped.
+   */
+  private resumableRound(t: Task, stage: Stage): number | null {
+    if (stage.type !== "agent" && stage.type !== "parallel") return null;
+    const agents = stage.type === "parallel" ? stage.stages : [stage];
+    const round = t.visits[stage.id] ?? 0;
+    let any = false;
+    for (const a of agents) {
+      const pt = t.turns?.[a.id];
+      if (!pt) continue;
+      if (pt.round === round && pt.session === sessionName(t.id, a.id) && (pt.result || turnPending(this.cx, pt.session, pt.sentAt))) any = true;
+      else delete t.turns![a.id];
+    }
+    return any && round > 0 ? round : null;
+  }
+
+  private clearTurns(t: Task, stage: Stage): void {
+    if (!t.turns) return;
+    for (const a of stage.type === "parallel" ? stage.stages : [stage]) delete t.turns[a.id];
+    if (!Object.keys(t.turns).length) delete t.turns;
   }
 
   private async runStage(t: Task, p: Pipeline, stage: Stage): Promise<StageResult> {
-    t.visits[stage.id] = (t.visits[stage.id] ?? 0) + 1;
+    try {
+      const r = await this.stage(t, p, stage);
+      this.clearTurns(t, stage);
+      return r;
+    } catch (e) {
+      // A runner that stops leaves its turns for the next one; anything else ends them (retry starts over).
+      if (!(e instanceof StageError && e.kind === "aborted")) {
+        this.clearTurns(t, stage);
+        writeTask(t);
+      }
+      throw e;
+    }
+  }
+
+  private async stage(t: Task, p: Pipeline, stage: Stage): Promise<StageResult> {
+    const resumed = this.resumableRound(t, stage);
+    if (resumed === null) t.visits[stage.id] = (t.visits[stage.id] ?? 0) + 1;
     const round = t.visits[stage.id]!;
     const start = Date.now();
     if (stage.type === "human") {
@@ -173,7 +257,7 @@ export class Runner {
       writeTask(t);
       return { outcome: "awaiting", at: Date.now(), ms: 0, round };
     }
-    this.log(t, `started (round ${round})`, stage.id);
+    this.log(t, resumed === null ? `started (round ${round})` : `resumed (round ${round}): the runner restarted while it ran`, stage.id);
     writeTask(t);
     if (stage.type === "run") {
       const checks: Check[] = [];
@@ -188,7 +272,7 @@ export class Runner {
       return { outcome, at: Date.now(), ms: Date.now() - start, round, checks };
     }
     const agents = stage.type === "parallel" ? stage.stages : [stage];
-    const results = await Promise.all(agents.map((a) => this.runAgent(t, p, a, round)));
+    const results = await Promise.all(agents.map((a) => this.runAgent(t, p, stage, a, round)));
     for (const [i, a] of agents.entries()) if (stage.type === "parallel") t.results[a.id] = results[i]!;
     t.feedback = null; // consumed
     if (p.workspace === "worktree" && agents.some((a) => !a.readOnly)) await this.commit(t, stage, round);
@@ -214,7 +298,7 @@ export class Runner {
     if (!p.pauseAt) return;
     let said = false;
     for (;;) {
-      const st = limitStatus(p.account || "default");
+      const st = limitStatus(taskAccount(t, p.account) ?? "default");
       const five = st?.five;
       if (!five || five.expired || five.projected < p.pauseAt || this.opts.signal.aborted) break;
       if (!said) this.log(t, `paused: the 5-hour limit is projected at ${Math.round(five.projected)}% (pauses over ${p.pauseAt}%)`);
@@ -237,41 +321,72 @@ export class Runner {
     };
   }
 
-  private async runAgent(t: Task, p: Pipeline, s: AgentStage, round: number): Promise<StageResult> {
-    await this.waitForUsage(t, p);
-    const start = Date.now();
+  private async runAgent(t: Task, p: Pipeline, top: Stage, s: AgentStage, round: number): Promise<StageResult> {
     const name = sessionName(t.id, s.id);
-    t.sessions[s.id] = name;
-    if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
-    const prompt = render(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
     const cx = this.cx;
-    const reuse = s.keepSession && round > 1;
-    if (!cx.get(name)?.live || !reuse) {
-      await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: p.account ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
-        // A session left over from an earlier attempt: replace it.
-        if (!(e instanceof Error) || !/exists|saved/.test(e.message)) throw e;
-        await cx.kill(name).catch(() => {});
-        try { cx.forget(name); } catch { /* gone */ }
-        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: p.account ?? "", notify: false, group: SESSION_GROUP });
-      });
+    // What a stopped runner left: this agent's result, or its turn still in progress in a live session.
+    const left = t.turns?.[s.id];
+    if (left?.result && left.round === round) return left.result;
+    const resume = left && left.round === round && left.session === name && turnPending(cx, name, left.sentAt) ? left : null;
+    const record = (sentAt: number) => {
+      (t.turns ??= {})[s.id] = { session: name, round, sentAt };
+      writeTask(t);
+    };
+    const onDenial = (screen: string, n: number) => {
+      const what = deniedAction(screen);
+      this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
+    };
+    const question = stageQuestions(p, top)[0];
+    const onLog = (text: string) => this.log(t, text, s.id);
+    const callbacks = {
+      outcome: s.outcome, onLog, onWarn: onLog,
+      ...(question ? {
+        question: { key: s.outcome, outcome: question },
+        onQuestionMenu: () => this.log(t, `closed a question menu; asked the agent to put its questions in the reply ("${question}")`, s.id),
+      } : {}),
+      onBackground: (what: string) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
+    };
+    const start = Date.now();
+    let answer: string | null;
+    let denials: number;
+    if (resume) {
+      // No new prompt and no new round: wait for the session to end the turn it is on, then read its reply.
+      this.log(t, `session ${name} still on round ${round}; waiting for its reply`, s.id);
+      const remaining = s.timeout * 60_000 - (Date.now() - resume.sentAt * 1000);
+      ({ answer, denials } = await awaitTurn(cx, name, resume.sentAt, {
+        timeoutMs: Math.max(60_000, remaining), maxDenials: p.maxDenials, signal: this.opts.signal, ...callbacks, onDenial,
+      }));
+    } else {
+      await this.waitForUsage(t, p);
+      t.sessions[s.id] = name;
+      if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
+      const prompt = stagePrompt(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
+      const asked = isQuestion(p, top, t.results[s.id]?.outcome);
+      const reuse = (s.keepSession || asked) && round > 1;
+      if (!cx.get(name)?.live || !reuse) {
+        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
+          // A session left over from an earlier attempt: replace it.
+          if (!(e instanceof Error) || !/exists|saved/.test(e.message)) throw e;
+          await cx.kill(name).catch(() => {});
+          try { cx.forget(name); } catch { /* gone */ }
+          await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP });
+        });
+      }
+      await waitReady(cx, name);
+      this.log(t, `session ${name}`, s.id);
+      ({ answer, denials } = await turn(cx, name, prompt, {
+        timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal, ...callbacks, onDenial, beforeSend: record,
+      }));
     }
-    await waitReady(cx, name);
-    this.log(t, `session ${name}`, s.id);
-    let { answer, denials } = await turn(cx, name, prompt, {
-      timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal,
-      onDenial: (screen, n) => {
-        const what = deniedAction(screen);
-        this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
-      },
-    });
-    let json = answer ? extractJson(answer) : null;
-    if (!json || json[s.outcome] === undefined) {
-      this.log(t, "no JSON block in the reply; asking for it", s.id);
+    let json = answer ? extractJson(answer, s.outcome) : null;
+    if (!json) {
+      // Once: the agent may only have forgotten the format. A second miss stops the task for you.
+      this.log(t, answer ? `the reply has no JSON with "${s.outcome}"; asking the session for it again` : "the session ended its turn without a reply; asking it for the JSON", s.id);
       const again = await turn(cx, name, `[clamux pipeline] Your reply did not end with the \`\`\`json block. Reply with only that block now, with the key "${s.outcome}" and a "summary".`, {
-        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal,
+        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal, beforeSend: record, ...callbacks,
       });
       answer = again.answer;
-      json = answer ? extractJson(answer) : null;
+      json = answer ? extractJson(answer, s.outcome) : null;
       denials += again.denials;
     }
     t.denials[s.id] = (t.denials[s.id] ?? 0) + denials;
@@ -280,18 +395,32 @@ export class Runner {
       t.costs[name] = transcriptCost(path);
       t.cost = Object.values(t.costs).reduce((a, b) => a + b, 0);
     }
-    if (!s.keepSession) { await cx.kill(name).catch(() => {}); try { cx.forget(name); } catch { /* gone */ } }
-    if (!json || json[s.outcome] === undefined) throw new StageError("reply", `the agent's reply had no JSON block with "${s.outcome}"`);
-    const outcome = String(json[s.outcome]);
+    const outcome = json && json[s.outcome] !== undefined ? String(json[s.outcome]) : undefined;
+    // A session that asked stays for the answer.
+    if (!s.keepSession && !isQuestion(p, top, outcome)) { await cx.kill(name).catch(() => {}); try { cx.forget(name); } catch { /* gone */ } }
+    if (!json || outcome === undefined) {
+      throw new StageError("reply", `the agent's reply had no JSON with "${s.outcome}", also after being asked again` +
+        (answer ? `; it ended with:\n${lastLines(answer, 6)}` : " (no reply)"));
+    }
     const summary = typeof json.summary === "string" ? json.summary : undefined;
     this.log(t, `→ ${outcome}${summary ? `: ${summary.split("\n")[0]!.slice(0, 100)}` : ""}`, s.id);
-    return { outcome, at: Date.now(), ms: Date.now() - start, round, summary, json, session: name };
+    const result: StageResult = { outcome, at: Date.now(), ms: Date.now() - start, round, summary, json, session: name };
+    // Kept until the whole stage is done, so a restart in the middle of a parallel stage does not run this agent again.
+    (t.turns ??= {})[s.id] = { session: name, round, sentAt: t.turns?.[s.id]?.sentAt ?? 0, result };
+    writeTask(t);
+    return result;
   }
 
   /** After a stage: the next stage on success, a goto on a matching outcome, or stop and wait for you. */
   private route(t: Task, p: Pipeline, stage: Stage, r: StageResult): void {
     if (isSuccess(r.outcome)) {
       t.stage++;
+      return;
+    }
+    if (isQuestion(p, stage, r.outcome)) {
+      t.status = "asking";
+      t.message = r.summary?.trim() || `(the agent answered "${r.outcome}" without saying what it asks; attach to its session to see)`;
+      this.log(t, `asks you: ${t.message.split("\n")[0]!.slice(0, 100)} · clamux pipeline answer ${t.id} -m "..."`, stage.id);
       return;
     }
     const g = stage.goto.find((x) => x.on.toLowerCase() === r.outcome.toLowerCase());
@@ -400,7 +529,7 @@ export async function rejectTask(id: string, note: string, discard = false): Pro
   const l = load(id);
   if ("ok" in l) return l;
   const { t, p } = l;
-  if (t.status !== "awaiting" && t.status !== "needs-you") return no(`'${id}' is ${t.status}; only a task waiting for you can be rejected`);
+  if (t.status !== "awaiting" && t.status !== "needs-you" && t.status !== "asking") return no(`'${id}' is ${t.status}; only a task waiting for you can be rejected`);
   if (discard) {
     t.status = "rejected";
     logEvent(t, `rejected and discarded${note ? `: ${note}` : ""}`);
@@ -423,14 +552,39 @@ export async function rejectTask(id: string, note: string, discard = false): Pro
   return ok(`↻ ${id} requeued at ${to}; your note goes to its agent`);
 }
 
+/** The feedback an answer becomes: the questions (in case the session is gone) and your answer. */
+export const answerFeedback = (questions: string, answer: string) =>
+  `You asked:\n${questions}\n\nThe user (a person) answered:\n${answer}`;
+
+/**
+ * Answers a task whose agent asked you something: it is queued again at the same stage (no goto is counted), with
+ * the questions and your answer as its feedback; the stage's session, kept when it asked, gets them if it still runs.
+ */
+export function answerTask(id: string, text: string): ActionResult {
+  const l = load(id);
+  if ("ok" in l) return l;
+  const { t, p } = l;
+  if (t.status !== "asking") return no(`'${id}' is ${t.status}; only a task whose agent asked you something can be answered`);
+  const answer = text.replace(/\r\n?/g, "\n").trim();
+  if (!answer) return no("the answer is empty");
+  const stage = p.stages[t.stage];
+  t.feedback = answerFeedback(t.message ?? "", answer);
+  t.status = "queued";
+  t.message = undefined;
+  logEvent(t, `answered: ${answer.replace(/\s*\n\s*/g, " · ")}`, stage?.id);
+  writeTask(t);
+  return ok(`↻ ${id} answered; ${stage?.id ?? "its stage"} goes on with your answer`);
+}
+
 /** Runs the stage a stopped task stopped at again. */
 export function retryTask(id: string): ActionResult {
   const t = readTask(id);
   if (!t) return no(`no task '${id}'`);
-  if (t.status !== "needs-you") return no(`'${id}' is ${t.status}; only a stopped task (needs-you) can be retried`);
+  if (t.status !== "needs-you" && t.status !== "asking") return no(`'${id}' is ${t.status}; only a stopped task (needs-you) can be retried`);
   t.status = "queued";
   t.message = undefined;
   t.denials = {};
+  delete t.turns; // a retry runs the stage again from a new prompt
   logEvent(t, "retry");
   writeTask(t);
   return ok(`↻ ${id} queued again`);

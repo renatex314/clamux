@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { renameRetry, writeAtomic } from "./atomic.js";
 import { childEnv } from "./env.js";
 import { RUN_DIR, configFile, endpointFor, errorFile, idFile, registryFile, screenFile, selfPath } from "./paths.js";
 import { handoffRunning } from "./handoff.js";
@@ -211,9 +212,8 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
       if (readStatus(name)?.state === "starting") writeStatus(name, { state: "idle", tool: null });
     }
     try {
-      const tmp = `${screenFile(name)}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, text);
-      fs.renameSync(tmp, screenFile(name));
+      // No waiting here: it would stall the pty. The temp file is removed and the next tick tries again.
+      writeAtomic(screenFile(name), text, { delays: [] });
     } catch {
       // a reader may hold the file open on Windows; the next tick retries
     }
@@ -343,7 +343,7 @@ export async function runHost(name: string, cfg: HostConfig, settingsPath: strin
           try {
             for (const f of [registryFile, configFile, screenFile, errorFile]) {
               try {
-                fs.renameSync(f(name), f(to));
+                renameRetry(f(name), f(to));
               } catch (e) {
                 if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
               }

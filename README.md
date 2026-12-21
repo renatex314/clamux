@@ -15,7 +15,7 @@ A terminal dashboard, CLI, TypeScript SDK and MCP server for running many Claude
 
 [Quick start](#quick-start) · [Dashboard](#dashboard) · [Groups](#groups) · [Accounts](#accounts) · [Pipelines](#pipelines) · [CLI](#cli) · [SDK](#sdk) · [MCP server](#mcp-server)
 
-<img src="docs/images/dashboard.png" alt="The clamux dashboard: sessions grouped into backend and frontend, one working, one waiting for input, with a live preview of the selected session" width="900">
+<img src="docs/images/dashboard.png" alt="The clamux dashboard: the sessions, metrics, economy and pipeline tabs; sessions grouped into backend and frontend, one working, one waiting for permission, with a live preview of the selected session" width="900">
 
 </div>
 
@@ -206,6 +206,8 @@ Set in the economy tab (or `economy` in `~/.clamux/config.json`), for clamux ses
 
 A pipeline takes a task through a series of stages: agents that do the work, commands that check it, agents that review it, and you. Each task gets its own git worktree and branch (`pipeline/<task>`), so several run at once without touching your working copy. When you approve, the branch is merged into its base branch with a fast-forward. Nothing is pushed.
 
+<p align="center"><img src="docs/images/pipeline.png" alt="The pipeline tab: three tasks in payments-api, two waiting for approval after implement, checks and review passed, one still being implemented" width="900"></p>
+
 ```bash
 clamux pipeline new trust-preaccept --goal "Pre-accept the folder-trust prompt for allowlisted dirs" \
   --set acceptance="Allowlisted dir: the session starts without the prompt" \
@@ -216,13 +218,24 @@ clamux pipeline show trust-preaccept
 clamux pipeline diff trust-preaccept
 clamux pipeline approve trust-preaccept                      # merge into the base branch
 clamux pipeline reject trust-preaccept -m "keep host.ts as it was"   # back to the implementer with your note
+clamux pipeline answer trust-preaccept -m "1: a  2: b"       # when its agent asks you something (?)
 ```
 
-The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it): tasks by project, the selected task's stages, checks, scope flags, review and history, and a live view of the stage at work. Keys: `a` approve, `r` reject with a note, `R` retry, `d` diff, `t` attach to the stage's session, `n` new task, `P` pipelines, `p` runner on/off, `x` delete.
+The same is in the **pipeline** tab of the dashboard (`Tab` until you reach it). On top, a table of the tasks (by project when there is more than one): status, task, current stage, a progress bar (stages done out of the pipeline's), cost and age; on a narrow screen AGE and then COST give way. Below, the selected task in five tabs, picked with `1`–`5` or `[` `]`:
+
+- **Summary**: what the task waits on you for (the human stage's question, the agent's questions, or why it stopped), in full; its inputs, account, pipeline, branch, base and cost; the scope flags; the newest stage output, and a live view of the stage at work.
+- **Stages**: one per line, with outcome, round and time, and the checks of `run` stages under them.
+- **Outputs**: the stages' summaries, one at a time (`←` `→`).
+- **History**: everything the task went through.
+- **Diff**: the changes on the task's branch (`d` opens it from anywhere).
+
+What the agents write (summaries, questions, notes) is markdown, and is drawn as such: bold, italics, headings, lists with their markers and indentation, code in its own colour, links with their address, pipe tables aligned. A line break the agent wrote stays one, and so does a line's indentation. `clamux pipeline show` draws it the same way on a terminal; piped, redirected, with `NO_COLOR` or `TERM=dumb` it prints the raw text, for copying and scripts.
+
+`↑` `↓` move in the table; `⏎` goes into the tab (`↑` `↓` choose a stage, `⏎` reads it) and `esc` comes back. In the texts, long lines wrap (`↑` `↓` `j` `k`, `space` and `PgUp`/`PgDn` scroll by screen rows); `w` turns the wrap off, then `←` `→` (`h` `l`) scroll sideways 8 columns at a time, `0` goes back to the first column and `$` to the last. In the diff, `[` `]` go to the previous/next file instead (`1`–`5` still change the tab). Keys for the task: `a` approve, `A` answer the agent's questions, `r` reject with a note, `R` retry, `t` attach to the stage's session, `x` delete; and `n` new task, `P` pipelines, `p` runner on/off. The key line shows only the ones the selected task's status takes.
 
 **Built-in pipelines**: `code-change` (implement → checks → review → approve, the default), `single-agent`, `research` and `parallel` (two agents at once, then a review). `clamux pipeline pipelines` lists what a project can use and whether each one is valid.
 
-**Your own pipelines** are YAML files in `.clamux/pipelines/` (the project's, versioned with it) or `~/.clamux/pipelines/` (yours, for every project). Start from a built-in one with `clamux pipeline init code-change --as my-flow`, then check it with `clamux pipeline check`.
+**Your own pipelines** are YAML files in `.clamux/pipelines/` (the project's, versioned with it) or `~/.clamux/pipelines/` (yours, for every project). Start from a built-in one with `clamux pipeline init code-change --as my-flow`, then check it with `clamux pipeline check` (it also warns, without failing, about a stage key nothing reads: a `deny:` written on the stage instead of under `permissions:`, a typo like `promt:`).
 
 ```yaml
 name: my-flow
@@ -232,6 +245,9 @@ inputs:                      # what a task of this pipeline asks for (the new-ta
   acceptance: { type: list }
   allowedPaths: { type: list, label: may change }   # files outside these get a ⚑ flag, not a failure
 workspace: worktree          # or dir: work in the project folder, no branch, no merge
+dir: ~/work/payments-api     # optional: the project this pipeline runs in (absolute or ~; must exist)
+account: work                # optional: the account its tasks run under by default (see Accounts)
+questions: [question, pergunta]   # outcomes that mean "the agent asks you" (this is the default)
 permissions:                 # for every agent stage (Claude Code rules)
   mode: acceptEdits
   allow: ["Bash(npm test *)"]
@@ -244,8 +260,9 @@ stages:
       Implement: {{goal}}
       {{#acceptance}}Criteria:
       {{acceptance}}{{/acceptance}}
-      {{#feedback}}Fix what this points out: {{feedback}}{{/feedback}}
-      Reply JSON: {"status": "done" | "blocked", "summary": "..."}
+      If something is unclear, ask: status "question", the questions in the summary.
+      {{#feedback}}Fix what this points out, or use these answers: {{feedback}}{{/feedback}}
+      Reply JSON: {"status": "done" | "question" | "blocked", "summary": "..."}
   - id: checks
     type: run                # shell commands in the worktree; any failure is "fail"
     run: [npm run typecheck, npm test]
@@ -267,12 +284,17 @@ stages:
 
 How a task moves:
 
-- Every agent stage ends its reply with a JSON block; the runner asks again once if it is missing. An outcome of `done`, `pass`, `ok` or `approve` goes on to the next stage. Anything else follows the stage's `goto` with that outcome, and the reason (failed check output, the reviewer's summary, your note) reaches the next agent as `{{feedback}}`.
+- Every agent stage ends its reply with a JSON block (a final bare `{...}` with the outcome key is accepted too); the runner asks again once if it is missing, then the task waits for you with the reason in its log. A session that finished its reply but never reported idle is read from its transcript after a quiet minute. A turn that ends while background agents the agent started are still running is not the end: the runner waits (within the stage's `timeout`) for the agent to pick up again when they report back. An outcome of `done`, `pass`, `ok` or `approve` goes on to the next stage. Anything else follows the stage's `goto` with that outcome, and the reason (failed check output, the reviewer's summary, your note) reaches the next agent as `{{feedback}}`. If that agent's prompt does not use `{{feedback}}` (or a `{{#feedback}}...{{/feedback}}` section), the runner appends it at the end, under `## Feedback from the previous round`, so a note is never lost; `clamux pipeline check` points those stages out.
 - Every `goto` needs a `max`. When it is used up, or an outcome has no `goto`, the task stops as `needs-you`: `retry` runs the stage again, `reject` sends it back or ends it.
+- An outcome listed in `questions:` (default `question` and `pergunta`; a stage's own `questions:` replaces the pipeline's, `[]` turns it off) means the agent asks you something: the task waits as `asking` (`?` in `ls`, `status` and the dashboard), with the reply's summary as its questions (`pipeline show`). `clamux pipeline answer <id> -m "1: a  2: b"` (also `-m -` for stdin, `-F <file>`; `A` in the dashboard) queues it again at the same stage, without counting a `goto`, with the questions and your answer as `{{feedback}}`. The stage's session is kept while it asks (even with `keepSession: false`), so the answer reaches the conversation that asked. A question menu the agent opens on screen (AskUserQuestion) is closed and the agent is told to put its questions in the reply instead; that is not a denial. `check` refuses a `goto` on a question outcome, and a success outcome in `questions:`.
 - A `parallel` stage runs its agent stages at the same time, in the same worktree.
+- A pipeline with `dir:` is tied to that folder, for a pipeline that only works there (its `.mcp.json`, its `CLAUDE.md`). `clamux pipeline new`/`add` without a folder, and the dashboard's new-task form, put the task in it; a different `--dir` is refused. `clamux pipeline check` fails if the folder does not exist. A pipeline in `~/.clamux/pipelines/` is still found from any folder, unless that project has one of the same name.
+- Each task runs under one [account](#accounts): `clamux pipeline new --account <name>` (`-A`), `account:` in a `pipeline add` file, or the account field of the dashboard's new-task form (`←` `→`, it starts at the pipeline's), else the pipeline's `account:`, else the default login (`default`). An account that does not exist (or is not a Claude Code one) is refused with the list of valid ones. The account is saved in the task when it is queued, so changing the pipeline's `account:` later does not move a task in progress. `pipeline ls` and `show` show it.
 - Prompts can use the task's inputs and `{{task}}`, `{{branch}}`, `{{base}}`, `{{round}}`, `{{feedback}}`, `{{changes}}` (files changed so far) and `{{previous.<stage>}}` (that stage's summary). `{{#x}}...{{/x}}` is kept only when `x` is set.
 - Permission prompts are denied and the agent is told why, up to `maxDenials` (default 3) per stage; then the task stops for you. Folders the pipeline works in are marked as trusted in Claude Code's config, so sessions don't stop on the trust prompt.
 - The runner runs two tasks at a time (`--parallel N`), and holds new agent stages while the 5-hour limit is projected over `pauseAt` (default 90%). Stopping it leaves running tasks as they are; the next runner picks them up.
+- `clamux pipeline parallel N` (or `start --parallel N` with the runner on) changes that limit without stopping anything: a higher one starts queued tasks at once, a lower one stops no task and only starts new ones once fewer run. `clamux pipeline kick <id>` starts a queued task now, even with every slot taken. `pipeline status` shows the limit in use.
+- `clamux pipeline stop` stops only the runner: the stage sessions keep working (nothing is lost, and they keep using the account). The next `start` resumes each agent stage where it was: if its session still works on the prompt, the runner waits for it; if it finished meanwhile, the runner reads its reply. Either way no new round and no second prompt, and the task keeps its slot. A stage starts over (a new round) only when its session is gone. To end the work as well, `clamux pipeline rm <id>` (or `kill` the stage's session).
 - Each stage's session is named `<task>-<stage>` and sits in the `pipeline` group, so you can attach to it like any other. Approving or rejecting with `--discard` removes the sessions and the worktree.
 
 Tasks live in `~/.clamux/pipeline/tasks/`, and the runner's log in `~/.clamux/pipeline/events.jsonl` (`clamux pipeline log -f`).

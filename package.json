@@ -1,6 +1,6 @@
 {
   "name": "@renatex314/clamux",
-  "version": "0.13.2",
+  "version": "0.14.0",
   "description": "Dashboard, CLI and SDK to run Claude Code, Codex and Antigravity CLI sessions with live working/idle status (macOS, Linux, Windows)",
   "type": "module",
   "bin": {
@@ -9,8 +9,9 @@
   "scripts": {
     "build": "tsup && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test \"test/*.test.mjs\"",
-    "prepublishOnly": "npm run typecheck && npm test"
+    "test": "npm run build && npm run build:test && node --test \"test/*.test.mjs\"",
+    "prepublishOnly": "npm run typecheck && npm test",
+    "build:test": "tsup --config tsup.test.config.ts"
   },
   "engines": {
     "node": ">=20"
@@ -24,7 +25,9 @@
     "node-pty": "^1.1.0",
     "react": "^19.3.1",
     "yaml": "^2.9.1",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "marked": "18.4.2",
+    "string-width": "^8.3.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",

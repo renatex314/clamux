@@ -2,11 +2,13 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { accountOfDir, sameDir } from "../accounts.js";
 import { handoffPolicyFor } from "../policy.js";
 import { selfName } from "../identity.js";
+import { writeAtomic } from "../atomic.js";
 import { USAGE_DIR, selfPath } from "../paths.js";
 import { liveSessions } from "../registry.js";
-import { readSaved } from "../saved.js";
+import { readSaved, type Saved } from "../saved.js";
 import { snapshot } from "../status.js";
 import { fmtLeft, fmtPct, fmtTok, fmtUsd, painter } from "./format.js";
 import { limitStatus, recordLimits, recordOwner, writeLive, type Live, type Snapshot } from "./limits.js";
@@ -46,9 +48,7 @@ export function readSummary(): Summary | null {
 
 export function writeSummary(s: Summary): void {
   fs.mkdirSync(USAGE_DIR, { recursive: true });
-  const tmp = `${SUMMARY()}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(s));
-  fs.renameSync(tmp, SUMMARY());
+  writeAtomic(SUMMARY(), JSON.stringify(s));
 }
 
 /** Starts a background scan (at most one at a time) so "today" stays current without slowing the status line. */
@@ -74,10 +74,31 @@ export function handoffThreshold(group: string | null): number {
   return h.mode === "off" ? Infinity : h.at;
 }
 
+/**
+ * The account whose usage limits this status line shows: the login of the Claude Code that runs it, told by its own
+ * `CLAUDE_CONFIG_DIR` (none, or `~/.claude`: the default login; an account's directory: that account). The saved
+ * session record is not enough on its own: a process that inherited CLAMUX_NAME/CLAMUX_ID from another session, or a
+ * session whose record is gone, would file its readings under the wrong account. Undefined when it cannot be told for
+ * sure (a directory that is no account's, with no record saying the session runs on the default login): then the
+ * reading is not kept.
+ */
+export function readingAccount(saved: Pick<Saved, "account"> | null, env = process.env.CLAUDE_CONFIG_DIR): string | undefined {
+  if (!env) return "default";
+  const account = accountOfDir(env);
+  if (account) return account;
+  if (sameDir(env, path.join(os.homedir(), ".claude"))) return "default";
+  // The user's own CLAUDE_CONFIG_DIR for the default login, as long as the session is known to run on it.
+  return saved && !saved.account ? "default" : undefined;
+}
+
 /** Records what the status line input says about the session and its account. */
 export function recordInput(name: string, inp: StatusInput, now: number): Live {
   const saved = readSaved(name);
-  const account = saved?.account || "default";
+  const reading = readingAccount(saved);
+  const account = reading ?? (saved?.account || "default");
+  // A Claude Code on another login than the session's (it inherited the session's variables): its readings are kept
+  // under its own account, but it is not the session, so the session's live file and conversations are left alone.
+  const foreign = reading !== undefined && saved !== null && reading !== (saved.account || "default");
   const group = saved?.group ?? null;
   const rl = inp.rate_limits;
   const win = (w?: { used_percentage?: number; resets_at?: number }) =>
@@ -86,7 +107,7 @@ export function recordInput(name: string, inp: StatusInput, now: number): Live {
       : undefined;
   const snap: Snapshot = { t: now, five: win(rl?.five_hour), seven: win(rl?.seven_day) };
   try {
-    recordLimits(account, snap);
+    if (reading !== undefined) recordLimits(reading, snap);
   } catch {
     // never break the status line
   }
@@ -101,6 +122,7 @@ export function recordInput(name: string, inp: StatusInput, now: number): Live {
     cost: inp.cost?.total_cost_usd ?? 0,
     sessionId: inp.session_id ?? null, transcriptPath: inp.transcript_path ?? null,
   };
+  if (foreign) return live;
   try {
     writeLive(live);
     if (live.sessionId) recordOwner(live.sessionId, { name, group, account });

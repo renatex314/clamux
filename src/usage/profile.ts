@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { isDefaultDir, stateFile as claudeStateFile } from "../accounts.js";
 import { RUN_DIR, USAGE_DIR } from "../paths.js";
 
 /**
@@ -16,10 +16,7 @@ export interface McpEntry { name: string; scope: "user" | "local" | "project"; c
 
 /** Claude Code's state file for a config directory: `~/.claude.json` for the default `~/.claude`. */
 function stateFile(configDir: string): string {
-  const def = path.join(os.homedir(), ".claude");
-  return path.resolve(configDir) === path.resolve(def) && !process.env.CLAUDE_CONFIG_DIR
-    ? path.join(os.homedir(), ".claude.json")
-    : path.join(configDir, ".claude.json");
+  return isDefaultDir(configDir) ? claudeStateFile(null) : path.join(configDir, ".claude.json");
 }
 
 function readJson(file: string): Record<string, unknown> | null {

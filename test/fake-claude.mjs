@@ -62,9 +62,10 @@ async function* bracketedPrompts() {
 
 // A clamux pipeline stage: reply with the JSON block the runner asks for. $HOME/fake-pipeline/<stage>.jsonl holds
 // the replies in order (the last one repeats); <stage>.write, if there, is written to fake-<stage>.txt in the folder.
+// A reply "raw:<text>" is sent as <text>, as is; one with "_nostop": true never reports Stop (the session stays working).
 function pipelineReply(prompt) {
   const m = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(prompt);
-  const retry = prompt.startsWith("[clamux pipeline] Your reply did not end");
+  const retry = prompt.startsWith("[clamux pipeline] Your reply did not end") || prompt.startsWith("[clamux pipeline] Nobody can answer menus");
   if (!m && !retry) return null;
   const stage = m ? m[1] : lastStage;
   lastStage = stage;
@@ -80,13 +81,32 @@ function pipelineReply(prompt) {
   } catch { /* nothing to write */ }
   fs.appendFileSync(path.join(process.env.HOME ?? ".", "fake-pipeline-prompts.txt"), `--- ${stage} ${n}\n${prompt}\n`);
   if (json === "none") return "I forgot the block";
+  if (typeof json === "string" && json.startsWith("raw:")) return json.slice(4);
+  if (json && json._nostop) { noStop = true; delete json._nostop; }
   return "Here is my result.\n```json\n" + JSON.stringify(json) + "\n```";
 }
 let lastStage = "";
+const backgroundDone = new Set();
+let noStop = false;
 const counts = {};
 
+// $HOME/fake-pipeline/<stage>.menu: the first prompt of that stage opens a question menu (AskUserQuestion) and
+// waits, like Claude Code, instead of replying.
+const menus = new Set();
+function pipelineMenu(prompt) {
+  const m = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(prompt);
+  if (!m || menus.has(m[1]) || !fs.existsSync(path.join(process.env.HOME ?? ".", "fake-pipeline", `${m[1]}.menu`))) return false;
+  menus.add(m[1]);
+  lastStage = m[1];
+  console.log("☐ Approach\nWhich one?\n❯ 1. a\n  2. b\nEnter to select · ↑/↓ to navigate · Esc to cancel");
+  hook("PermissionRequest", { tool_name: "AskUserQuestion" });
+  return true;
+}
+
 const prompts = process.env.FAKE_BRACKETED === "1" ? bracketedPrompts() : readline.createInterface({ input: process.stdin });
-for await (const line of prompts) {
+for await (const raw of prompts) {
+  // The Escape that closed a menu arrives in front of the next prompt.
+  const line = raw.replace(/^\x1b+/, "");
   // Slash commands clamux types during a handoff: /clear starts a new conversation (SessionStart, source "clear"),
   // whose hook output is saved next to the transcript for the test to read; /model only answers.
   if (line.trim() === "/clear") {
@@ -104,10 +124,31 @@ for await (const line of prompts) {
     fs.writeFileSync(to[1], "# Handoff\n\n## Goal\nfinish the fake task\n\n## Next\n- write the tests\n");
   }
   log("user", line);
+  // $HOME/fake-pipeline/<stage>.background (milliseconds): the first turn of that stage starts a background agent
+  // the hook does not see, ends without the JSON block while Claude Code shows it running, and goes on when it is done.
+  const bgStage = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(line)?.[1];
+  const bgFile = bgStage && path.join(process.env.HOME ?? ".", "fake-pipeline", `${bgStage}.background`);
+  if (bgFile && !backgroundDone.has(bgStage) && fs.existsSync(bgFile)) {
+    backgroundDone.add(bgStage);
+    const text = "I started a background agent for the audit; I will go on when it reports back.";
+    log("assistant", [{ type: "text", text }]);
+    console.log(text);
+    hook("Stop");
+    console.log("\u273b Waiting for 1 background agent to finish");
+    console.log("\u25ef general-purpose  Writing the audit report");
+    await sleep(Number(fs.readFileSync(bgFile, "utf8")) || 3000);
+    process.stdout.write("\x1b[2J\x1b[H");
+    console.log("background agent finished");
+    log("user", "<task-notification>\n<task-id>ag1</task-id>\n<status>completed</status>\n</task-notification>");
+  }
   hook("PreToolUse");
+  if (pipelineMenu(line)) continue;
   log("assistant", [{ type: "text", text: "thinking out loud" }, { type: "tool_use", name: "Bash" }]);
   log("user", [{ type: "tool_result", content: "ok" }]);
   await sleep(Number(process.env.FAKE_WORK_MS ?? 1000));
+  // A pipeline test holds a session busy while $HOME/fake-pipeline/<session>.hold exists.
+  const hold = path.join(process.env.HOME ?? ".", "fake-pipeline", `${process.env.CLAMUX_NAME ?? "x"}.hold`);
+  while (fs.existsSync(hold)) await sleep(100);
   // FAKE_WIN32_INPUT=1: like ConPTY when the app reconfigures input, ask the terminal for win32-input-mode
   // (split in two writes, as can happen).
   if (process.env.FAKE_WIN32_INPUT === "1") { process.stdout.write("\x1b[?90"); await sleep(20); process.stdout.write("01h"); }
@@ -123,6 +164,7 @@ for await (const line of prompts) {
   log("assistant", [{ type: "thinking", thinking: "" }]);
   log("assistant", [{ type: "text", text: reply }]);
   hook("PostToolUse");
+  if (noStop) { noStop = false; continue; }
   hook("Stop");
 }
 hook("SessionEnd");

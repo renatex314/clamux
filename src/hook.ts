@@ -193,11 +193,26 @@ const BG_SCAN_BYTES = 32 * 1024 * 1024;
 /** The background task a tool call just started, if it started one. */
 function backgroundTask(p: Payload, transcriptPath: string | null): BackgroundTask | null {
   const input = p.tool_input ?? {};
-  if (input.run_in_background !== true && p.tool_name !== "Monitor") return null;
+  if (input.run_in_background !== true && p.tool_name !== "Monitor" && !asyncAgent(p)) return null;
   const id = typeof p.tool_use_id === "string" && p.tool_use_id ? p.tool_use_id : null;
   const task = taskIdOf(p.tool_response);
   if (!id && !task) return null;
   return { id, task, at: Date.now() / 1000, off: fileSize(transcriptPath) };
+}
+
+/**
+ * An agent that went on in the background without run_in_background in its input (Claude Code can send one there
+ * by itself, or the user can with Ctrl-b): its response says it was launched asynchronously.
+ */
+function asyncAgent(p: Payload): boolean {
+  if (p.tool_name !== "Agent" && p.tool_name !== "Task") return false;
+  let text = "";
+  try {
+    text = typeof p.tool_response === "string" ? p.tool_response : JSON.stringify(p.tool_response ?? "");
+  } catch {
+    return false;
+  }
+  return /"status"\s*:\s*"async_launched"|"isAsync"\s*:\s*true|(?:^|"text"\s*:\s*")Async agent launched/i.test(text);
 }
 
 /** The task id in a tool's response: a field (Bash, PowerShell, Agent...) or the "with ID: x" of its text. */

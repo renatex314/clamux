@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { HandoffPolicy } from "./groups.js";
+import { writeAtomic } from "./atomic.js";
 import { HOME_DIR } from "./paths.js";
 
 /** Settings that apply to every session. */
@@ -36,8 +37,6 @@ export function readConfig(): Config {
 export function writeConfig(fields: Partial<Config>): Config {
   const next = { ...readConfig(), ...fields };
   fs.mkdirSync(HOME_DIR, { recursive: true });
-  const tmp = `${CONFIG}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
-  fs.renameSync(tmp, CONFIG);
+  writeAtomic(CONFIG, JSON.stringify(next, null, 2));
   return next;
 }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeAtomic } from "./atomic.js";
 import { SAVED_DIR } from "./paths.js";
 
 export type Agent = "claude" | "codex" | "agy";
@@ -42,9 +43,7 @@ export function readSaved(name: string): Saved | null {
 
 export function writeSaved(name: string, rec: Saved): void {
   fs.mkdirSync(SAVED_DIR, { recursive: true });
-  const tmp = `${file(name)}.${process.pid}.tmp`; // not *.json, so listings never see it
-  fs.writeFileSync(tmp, JSON.stringify(rec));
-  fs.renameSync(tmp, file(name));
+  writeAtomic(file(name), JSON.stringify(rec)); // the temp name is not *.json, so listings never see it
 }
 
 /** Merges fields into an existing record; does nothing for sessions that were never saved. */
