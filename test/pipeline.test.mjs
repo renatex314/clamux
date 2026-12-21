@@ -229,6 +229,39 @@ describe("clamux pipeline", () => {
     assert.doesNotMatch(promptsOf("rn1").at(-1), /with this note/); // consumed: the review does not get it
   });
 
+  test("a reject note goes after the feedback no agent has used yet, with or without a note", async (t) => {
+    t.after(() => clamux("pipeline", "rm", "rj1").catch(() => {}));
+    // The review sends it back; the implementer then never gives its JSON: it stops with that feedback not consumed.
+    setFake({
+      "implement.write": "r",
+      "implement.jsonl": '{"status":"done","summary":"one"}\n"none"\n',
+      "review.jsonl": '{"verdict":"CHANGES","summary":"rename the function"}\n{"verdict":"APPROVE","summary":"ok"}\n',
+    });
+    await clamux("pipeline", "new", "rj1", "-p", "t", "--dir", proj, "--goal", "g");
+    await clamux("pipeline", "run", "--until-idle");
+    const stopped = task("rj1");
+    assert.equal(stopped.status, "needs-you");
+    assert.match(stopped.feedback, /rename the function/);
+
+    await clamux("pipeline", "reject", "rj1");
+    assert.equal(task("rj1").feedback, "review said:\nrename the function\n\nRejected by a person, without a note: look again at the goal and the criteria.");
+    fs.writeFileSync(path.join(tmp, ".clamux/pipeline/tasks/rj1.json"), JSON.stringify(stopped));
+    await clamux("pipeline", "reject", "rj1", "-m", "use tabs");
+    assert.equal(task("rj1").feedback, "review said:\nrename the function\n\nYour reviewer (a person) rejected it:\nuse tabs");
+
+    setFake({ "implement.write": "r2" });
+    await clamux("pipeline", "run", "--until-idle");
+    let s = task("rj1");
+    assert.equal(s.status, "awaiting", s.message);
+    assert.equal(s.feedback, null);
+    const got = promptsOf("rj1").filter((p) => p.startsWith("implement")).at(-1);
+    assert.match(got, /FEEDBACK: review said:\nrename the function\n\nYour reviewer \(a person\) rejected it:\nuse tabs/);
+    // Consumed: the next reject has only its own note.
+    await clamux("pipeline", "reject", "rj1", "-m", "one more thing");
+    s = task("rj1");
+    assert.equal(s.feedback, "Your reviewer (a person) rejected it:\none more thing");
+  });
+
   test("a retry note reaches a prompt without {{feedback}}, in round 1 too; without a note nothing is added", async (t) => {
     t.after(() => clamux("pipeline", "rm", "rn2").catch(() => {}));
     setFake({ "implement.jsonl": '{"status":"blocked","summary":"no key"}\n' });

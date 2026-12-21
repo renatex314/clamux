@@ -527,7 +527,7 @@ export async function approveTask(id: string): Promise<ActionResult> {
 /**
  * Rejects a task waiting for you (or stopped): with `discard` it ends there (branch and worktree deleted);
  * otherwise it goes back to the stage the human stage's reject goto names (or the first agent stage), with your
- * note as the feedback.
+ * note as the feedback, after any feedback no agent has consumed yet.
  */
 export async function rejectTask(id: string, note: string, discard = false): Promise<ActionResult> {
   const l = load(id);
@@ -547,7 +547,7 @@ export async function rejectTask(id: string, note: string, discard = false): Pro
   const to = g?.to ?? p.stages.find((s) => s.type === "agent" || s.type === "parallel")?.id;
   if (!to) return no(`${t.pipeline} has no stage to send the task back to; reject with --discard`);
   if (stage && g) t.gotos[`${stage.id}->${g.to}`] = (t.gotos[`${stage.id}->${g.to}`] ?? 0) + 1;
-  t.feedback = note ? `Your reviewer (a person) rejected it:\n${note}` : "Rejected by a person, without a note: look again at the goal and the criteria.";
+  t.feedback = joinFeedback(t.feedback, note ? `Your reviewer (a person) rejected it:\n${note}` : "Rejected by a person, without a note: look again at the goal and the criteria.");
   t.stage = p.stages.findIndex((s) => s.id === to);
   t.status = "queued";
   t.message = undefined;
