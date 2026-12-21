@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { defaultClaudeDir } from "./accounts.js";
 
 export const isUuid = (s: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 
@@ -10,7 +10,7 @@ export const isUuid = (s: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
  */
 export function findClaudeSession(
   id: string,
-  configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+  configDir = defaultClaudeDir(),
 ): { transcriptPath: string; cwd: string | null } | null {
   if (!isUuid(id)) return null;
   const projects = path.join(configDir, "projects");

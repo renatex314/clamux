@@ -35,13 +35,37 @@ export function writeAccounts(accounts: Record<string, Account>): void {
   fs.renameSync(tmp, ACCOUNTS);
 }
 
+/** Whether two paths name the same directory (case-insensitively on Windows). */
+export const sameDir = (a: string, b: string) =>
+  process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+
+/** The registered Claude account whose config directory is `dir`, if any. */
+export function accountOfDir(dir: string, accounts = readAccounts()): string | undefined {
+  for (const [name, a] of Object.entries(accounts)) if ((!a.agent || a.agent === "claude") && sameDir(a.dir, dir)) return name;
+  return undefined;
+}
+
+/**
+ * `CLAUDE_CONFIG_DIR` when it is the user's own setting, not one a clamux account put there. A session on an account
+ * runs with `CLAUDE_CONFIG_DIR=<account dir>`, and so does everything started inside it (its MCP servers, the status
+ * line, `clamux` commands its agent runs): taken at face value there, the default login would be that account.
+ */
+function ownConfigDir(): string | undefined {
+  const env = process.env.CLAUDE_CONFIG_DIR;
+  return env && !accountOfDir(env) ? env : undefined;
+}
+
 /** The config directory Claude Code uses when no account is chosen. */
-export const defaultClaudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+export const defaultClaudeDir = () => ownConfigDir() || path.join(os.homedir(), ".claude");
+
+/** Whether `dir` is the default login's config directory. */
+export const isDefaultDir = (dir: string) => sameDir(dir, defaultClaudeDir());
 
 /** Claude Code's global state file for a config directory (`~/.claude.json` for the default one). */
-function stateFile(dir: string | null): string {
+export function stateFile(dir: string | null): string {
   if (dir) return path.join(dir, ".claude.json");
-  return process.env.CLAUDE_CONFIG_DIR ? path.join(process.env.CLAUDE_CONFIG_DIR, ".claude.json") : path.join(os.homedir(), ".claude.json");
+  const own = ownConfigDir();
+  return own ? path.join(own, ".claude.json") : path.join(os.homedir(), ".claude.json");
 }
 
 function readState(dir: string | null): Record<string, unknown> | null {

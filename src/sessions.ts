@@ -9,7 +9,7 @@ import { childEnv } from "./env.js";
 import { selfName } from "./identity.js";
 import type { HostConfig } from "./host.js";
 import {
-  accountEnv, defaultClaudeDir, newAccountDir, readAccounts, shareDefaults, writeAccounts, type Account,
+  accountEnv, accountOfDir, defaultClaudeDir, newAccountDir, readAccounts, shareDefaults, writeAccounts, type Account,
 } from "./accounts.js";
 import { readConfig } from "./config.js";
 import {
@@ -538,6 +538,18 @@ export function cleanStale(): string[] {
 }
 
 /** Explicit Codex approval choices take precedence over the global default. */
+/**
+ * The environment of a session host. A Claude session without an account runs on the default login: a
+ * `CLAUDE_CONFIG_DIR` inherited from a session on an account (an agent there creating it) would put it on that
+ * account instead, so it is dropped; one the user set themselves is kept.
+ */
+function sessionEnv(agent: Agent, accountDir: string | undefined, vars: Record<string, string>): Record<string, string> {
+  if (accountDir) return childEnv({ ...vars, ...accountEnv(agent, accountDir) });
+  const env = childEnv(vars);
+  if (agent === "claude" && env.CLAUDE_CONFIG_DIR && accountOfDir(env.CLAUDE_CONFIG_DIR)) delete env.CLAUDE_CONFIG_DIR;
+  return env;
+}
+
 function skipPermissionPrompts(agent: Agent, args: string[]): string[] {
   if (agent !== "codex") {
     const flag = "--dangerously-skip-permissions";
@@ -595,7 +607,7 @@ async function startHost(
     windowsHide: true,
     cwd,
     // Account settings are scoped to this host and its agent.
-    env: childEnv({ CLAMUX_NAME: name, CLAMUX_ID: crypto.randomBytes(6).toString("hex"), CLAMUX_NOTIFY: notify ? "1" : "0", ...(accountDir ? accountEnv(agent, accountDir) : {}) }),
+    env: sessionEnv(agent, accountDir, { CLAMUX_NAME: name, CLAMUX_ID: crypto.randomBytes(6).toString("hex"), CLAMUX_NOTIFY: notify ? "1" : "0" }),
   });
   let hostExited = false;
   host.on("exit", () => (hostExited = true));
