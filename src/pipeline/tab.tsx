@@ -22,6 +22,7 @@ type Sub =
   | { kind: "list" }
   | { kind: "reject"; discard: boolean }
   | { kind: "answer" }
+  | { kind: "retry" }
   | { kind: "confirm-rm" }
   | { kind: "pipelines"; sel: number }
   | { kind: "new"; project: string; pipeline: number; field: number; values: Record<string, string>; accounts: string[] };
@@ -103,7 +104,7 @@ export function PipelineTab({
   const [pasted, setPasted] = useState(0);
   const setSub = (s: Sub) => {
     setSubState(s);
-    onBusy(s.kind === "reject" || s.kind === "answer" || s.kind === "new" || s.kind === "confirm-rm");
+    onBusy(s.kind === "reject" || s.kind === "answer" || s.kind === "retry" || s.kind === "new" || s.kind === "confirm-rm");
   };
   useEffect(() => {
     const t = setInterval(() => { setTasks(visibleTasks()); setRunner(readRunner()); }, 1000);
@@ -301,7 +302,7 @@ export function PipelineTab({
   usePaste((pastedText) => {
     if (working) return;
     const flat1 = pastedText.replace(/\r\n|\r|\n/g, " ").replace(/\t/g, " ");
-    if (sub.kind === "reject" || sub.kind === "answer") { setInput((v) => v + flat1); return setPasted((n) => n + 1); }
+    if (sub.kind === "reject" || sub.kind === "answer" || sub.kind === "retry") { setInput((v) => v + flat1); return setPasted((n) => n + 1); }
     if (sub.kind === "new") {
       const f = formFields(sub)[sub.field];
       if (!f || f.type === "choice") return;
@@ -349,7 +350,7 @@ export function PipelineTab({
       if (key.tab) return setSub({ ...sub, discard: !sub.discard });
       return;
     }
-    if (sub.kind === "answer") {
+    if (sub.kind === "answer" || sub.kind === "retry") {
       if (key.escape) { setSub({ kind: "list" }); return say("cancelled"); }
       return;
     }
@@ -428,7 +429,12 @@ export function PipelineTab({
       setInput("");
       return setSub({ kind: "answer" });
     }
-    if (ch === "R") return act(retryTask(sel.id));
+    if (ch === "R") {
+      // What cannot be retried is refused right away (retryTask says why), before you type a note.
+      if (sel.status !== "needs-you" && sel.status !== "asking") return act(retryTask(sel.id));
+      setInput("");
+      return setSub({ kind: "retry" });
+    }
     if (ch === "x") return setSub({ kind: "confirm-rm" });
     if (ch === "t") return liveName ? onAttach(liveName) : say(`'${sel.id}' has no running session`);
     if (ch === "d") {
@@ -444,6 +450,7 @@ export function PipelineTab({
       case "new": return "↑↓/Tab field  ←→ pipeline/account  type to edit  ⏎ next (on the last field: queue it)  esc cancel";
       case "reject": return "type your note  Tab requeue/discard  ⏎ send  esc cancel";
       case "answer": return "type your answer (e.g. 1: a  2: b)  ⏎ send  esc cancel";
+      case "retry": return "type a note for the agent (empty: just retry)  ⏎ retry  esc cancel";
       case "confirm-rm": return `delete ${sel?.id ?? "?"}, its sessions, branch and worktree? y yes, any other key no`;
       case "pipelines": return "↑↓ choose  esc back  ·  edit the YAML files, then: clamux pipeline check  ·  clamux pipeline init <template> to start one";
       default: break;
@@ -654,6 +661,17 @@ export function PipelineTab({
         ...lineRows(markdownLines(sel.message ?? "", "  ", contentW), contentW, Math.max(1, contentH - 5)),
         <Text key="s2"> </Text>,
         <Box key="in"><Text>answer › </Text><TextInput key={`in${pasted}`} value={input} onChange={setInput} onSubmit={(v) => { if (!v.trim()) return; setSub({ kind: "list" }); act(answerTask(sel.id, v)); }} /></Box>,
+      ];
+    } else if (sub.kind === "retry" && sel) {
+      // The note wraps: its rows come out of the reason's, so what you type stays on screen.
+      const noteRows = Math.floor(textWidth(`note › ${input} `) / Math.max(1, contentW)) + 1;
+      const why = (sel.message ?? "").split("\n").map((l) => ({ text: `  ${l}` }));
+      content = [
+        <Text key="h" bold color="cyan">retry {sel.id}</Text>,
+        <Text key="d" dimColor wrap="truncate-end">the same stage runs again; its agent gets your note and why it stopped:</Text>,
+        ...lineRows(why, contentW, Math.max(1, contentH - 3 - noteRows)),
+        <Text key="s"> </Text>,
+        <Box key="in"><Text>note › </Text><TextInput key={`in${pasted}`} value={input} onChange={setInput} onSubmit={(v) => { setSub({ kind: "list" }); act(retryTask(sel.id, v)); }} /></Box>,
       ];
     } else if (sub.kind === "reject" && sel) {
       content = [

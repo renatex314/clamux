@@ -273,7 +273,7 @@ export function askBlock(t: Task, p: Pipeline | null): { title: string; color: s
     return { title: `? Questions for you at ${at}`, color: "cyan", body: body(t.message), hint: `A answer (or: clamux pipeline answer ${t.id} -m "1: a  2: b") · r reject · R run the stage again`, md: true };
   }
   if (t.status === "needs-you") {
-    return { title: `! Stopped at ${at}`, color: "red", body: body(t.message ?? "it needs you"), hint: "R retry · r reject with a note", md: false };
+    return { title: `! Stopped at ${at}`, color: "red", body: body(t.message ?? "it needs you"), hint: "R retry (with a note, if you like) · r reject with a note", md: false };
   }
   return null;
 }
