@@ -3,11 +3,13 @@ import { readGroups, setGroup } from "../sessions.js";
 import { limitStatus } from "../usage/limits.js";
 import { transcriptCost } from "../usage/scan.js";
 import { StageError, agentArgs, ensureTrusted, extractJson, lastLines, replyFooter, turn, waitReady } from "./agent.js";
-import { findPipeline, isBroken, isSuccess, render, type AgentStage, type Pipeline, type Stage, type Vars } from "./defs.js";
+import {
+  findPipeline, isBroken, isQuestion, isSuccess, render, stageQuestions, type AgentStage, type Pipeline, type Stage, type Vars,
+} from "./defs.js";
 import {
   changes, commitAll, currentBranch, ensureWorktree, git, isRepo, mergeInto, removeWorktree, run, scopeFlags,
 } from "./git.js";
-import { FINISHED, listTasks, logEvent, readTask, removeTask, worktreeDir, writeRunner, writeTask, type Check, type StageResult, type Task } from "./tasks.js";
+import { FINISHED, listTasks, logEvent, readTask, removeTask, taskAccount, worktreeDir, writeRunner, writeTask, type Check, type StageResult, type Task } from "./tasks.js";
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((r) => {
   const t = setTimeout(r, ms);
@@ -149,7 +151,7 @@ export class Runner {
   private async prepare(t: Task, p: Pipeline): Promise<void> {
     if (p.workspace === "dir") {
       t.worktree = t.project;
-      ensureTrusted(t.project, p.account);
+      ensureTrusted(t.project, taskAccount(t, p.account));
       return;
     }
     if (!(await isRepo(t.project))) throw new Error(`${t.project} is not a git repository (worktree pipelines need one)`);
@@ -159,7 +161,7 @@ export class Runner {
     t.branch ??= `pipeline/${t.id}`;
     t.worktree ??= worktreeDir(t.id);
     await ensureWorktree(t.project, t.worktree, t.branch, t.baseCommit);
-    ensureTrusted(t.worktree, p.account);
+    ensureTrusted(t.worktree, taskAccount(t, p.account));
   }
 
   private async runStage(t: Task, p: Pipeline, stage: Stage): Promise<StageResult> {
@@ -188,7 +190,7 @@ export class Runner {
       return { outcome, at: Date.now(), ms: Date.now() - start, round, checks };
     }
     const agents = stage.type === "parallel" ? stage.stages : [stage];
-    const results = await Promise.all(agents.map((a) => this.runAgent(t, p, a, round)));
+    const results = await Promise.all(agents.map((a) => this.runAgent(t, p, stage, a, round)));
     for (const [i, a] of agents.entries()) if (stage.type === "parallel") t.results[a.id] = results[i]!;
     t.feedback = null; // consumed
     if (p.workspace === "worktree" && agents.some((a) => !a.readOnly)) await this.commit(t, stage, round);
@@ -214,7 +216,7 @@ export class Runner {
     if (!p.pauseAt) return;
     let said = false;
     for (;;) {
-      const st = limitStatus(p.account || "default");
+      const st = limitStatus(taskAccount(t, p.account) ?? "default");
       const five = st?.five;
       if (!five || five.expired || five.projected < p.pauseAt || this.opts.signal.aborted) break;
       if (!said) this.log(t, `paused: the 5-hour limit is projected at ${Math.round(five.projected)}% (pauses over ${p.pauseAt}%)`);
@@ -237,7 +239,8 @@ export class Runner {
     };
   }
 
-  private async runAgent(t: Task, p: Pipeline, s: AgentStage, round: number): Promise<StageResult> {
+  /** One agent of a stage (`top`: the stage itself, or the parallel stage holding it). */
+  private async runAgent(t: Task, p: Pipeline, top: Stage, s: AgentStage, round: number): Promise<StageResult> {
     await this.waitForUsage(t, p);
     const start = Date.now();
     const name = sessionName(t.id, s.id);
@@ -245,24 +248,31 @@ export class Runner {
     if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
     const prompt = render(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
     const cx = this.cx;
-    const reuse = s.keepSession && round > 1;
+    // After a question the session was kept (even without keepSession), so the answer lands where it was asked.
+    const asked = isQuestion(p, top, t.results[s.id]?.outcome);
+    const reuse = (s.keepSession || asked) && round > 1;
     if (!cx.get(name)?.live || !reuse) {
-      await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: p.account ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
+      await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
         // A session left over from an earlier attempt: replace it.
         if (!(e instanceof Error) || !/exists|saved/.test(e.message)) throw e;
         await cx.kill(name).catch(() => {});
         try { cx.forget(name); } catch { /* gone */ }
-        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: p.account ?? "", notify: false, group: SESSION_GROUP });
+        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP });
       });
     }
     await waitReady(cx, name);
     this.log(t, `session ${name}`, s.id);
+    const question = stageQuestions(p, top)[0];
     let { answer, denials } = await turn(cx, name, prompt, {
       timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal,
       onDenial: (screen, n) => {
         const what = deniedAction(screen);
         this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
       },
+      ...(question ? {
+        question: { key: s.outcome, outcome: question },
+        onQuestionMenu: () => this.log(t, `closed a question menu; asked the agent to put its questions in the reply ("${question}")`, s.id),
+      } : {}),
     });
     let json = answer ? extractJson(answer) : null;
     if (!json || json[s.outcome] === undefined) {
@@ -280,9 +290,10 @@ export class Runner {
       t.costs[name] = transcriptCost(path);
       t.cost = Object.values(t.costs).reduce((a, b) => a + b, 0);
     }
-    if (!s.keepSession) { await cx.kill(name).catch(() => {}); try { cx.forget(name); } catch { /* gone */ } }
-    if (!json || json[s.outcome] === undefined) throw new StageError("reply", `the agent's reply had no JSON block with "${s.outcome}"`);
-    const outcome = String(json[s.outcome]);
+    const outcome = json && json[s.outcome] !== undefined ? String(json[s.outcome]) : undefined;
+    // A session that asked stays for the answer.
+    if (!s.keepSession && !isQuestion(p, top, outcome)) { await cx.kill(name).catch(() => {}); try { cx.forget(name); } catch { /* gone */ } }
+    if (!json || outcome === undefined) throw new StageError("reply", `the agent's reply had no JSON block with "${s.outcome}"`);
     const summary = typeof json.summary === "string" ? json.summary : undefined;
     this.log(t, `→ ${outcome}${summary ? `: ${summary.split("\n")[0]!.slice(0, 100)}` : ""}`, s.id);
     return { outcome, at: Date.now(), ms: Date.now() - start, round, summary, json, session: name };
@@ -292,6 +303,12 @@ export class Runner {
   private route(t: Task, p: Pipeline, stage: Stage, r: StageResult): void {
     if (isSuccess(r.outcome)) {
       t.stage++;
+      return;
+    }
+    if (isQuestion(p, stage, r.outcome)) {
+      t.status = "asking";
+      t.message = r.summary?.trim() || `(the agent answered "${r.outcome}" without saying what it asks; attach to its session to see)`;
+      this.log(t, `asks you: ${t.message.split("\n")[0]!.slice(0, 100)} · clamux pipeline answer ${t.id} -m "..."`, stage.id);
       return;
     }
     const g = stage.goto.find((x) => x.on.toLowerCase() === r.outcome.toLowerCase());
@@ -400,7 +417,7 @@ export async function rejectTask(id: string, note: string, discard = false): Pro
   const l = load(id);
   if ("ok" in l) return l;
   const { t, p } = l;
-  if (t.status !== "awaiting" && t.status !== "needs-you") return no(`'${id}' is ${t.status}; only a task waiting for you can be rejected`);
+  if (t.status !== "awaiting" && t.status !== "needs-you" && t.status !== "asking") return no(`'${id}' is ${t.status}; only a task waiting for you can be rejected`);
   if (discard) {
     t.status = "rejected";
     logEvent(t, `rejected and discarded${note ? `: ${note}` : ""}`);
@@ -423,11 +440,35 @@ export async function rejectTask(id: string, note: string, discard = false): Pro
   return ok(`↻ ${id} requeued at ${to}; your note goes to its agent`);
 }
 
+/** The feedback an answer becomes: the questions (in case the session is gone) and your answer. */
+export const answerFeedback = (questions: string, answer: string) =>
+  `You asked:\n${questions}\n\nThe user (a person) answered:\n${answer}`;
+
+/**
+ * Answers a task whose agent asked you something: it is queued again at the same stage (no goto is counted), with
+ * the questions and your answer as its feedback; the stage's session, kept when it asked, gets them if it still runs.
+ */
+export function answerTask(id: string, text: string): ActionResult {
+  const l = load(id);
+  if ("ok" in l) return l;
+  const { t, p } = l;
+  if (t.status !== "asking") return no(`'${id}' is ${t.status}; only a task whose agent asked you something can be answered`);
+  const answer = text.replace(/\r\n?/g, "\n").trim();
+  if (!answer) return no("the answer is empty");
+  const stage = p.stages[t.stage];
+  t.feedback = answerFeedback(t.message ?? "", answer);
+  t.status = "queued";
+  t.message = undefined;
+  logEvent(t, `answered: ${answer.replace(/\s*\n\s*/g, " · ")}`, stage?.id);
+  writeTask(t);
+  return ok(`↻ ${id} answered; ${stage?.id ?? "its stage"} goes on with your answer`);
+}
+
 /** Runs the stage a stopped task stopped at again. */
 export function retryTask(id: string): ActionResult {
   const t = readTask(id);
   if (!t) return no(`no task '${id}'`);
-  if (t.status !== "needs-you") return no(`'${id}' is ${t.status}; only a stopped task (needs-you) can be retried`);
+  if (t.status !== "needs-you" && t.status !== "asking") return no(`'${id}' is ${t.status}; only a stopped task (needs-you) can be retried`);
   t.status = "queued";
   t.message = undefined;
   t.denials = {};

@@ -332,11 +332,13 @@ function App({ onAction }: { onAction: (a: Action) => void }) {
     if (mode.kind === "send" || mode.kind === "new-name" || mode.kind === "new-id" || mode.kind === "group-name") {
       return setInput((v) => v + (mode.kind === "send" ? text : text.replace(/\s+/g, "")));
     }
-    if (mode.kind !== "list" || !sel) return; // in "keys" mode the passthrough forwards it
+    // Only from the sessions tab: on the others the selected session is not on screen (the pipeline tab has its own
+    // paste, into its fields).
+    if (mode.kind !== "list" || tab !== "sessions" || !sel) return; // in "keys" mode the passthrough forwards it
     if (!sel.live) return setMsg(`'${sel.name}' is not running - nothing pasted`);
     const name = sel.name;
     void pasteInto(name, text).then((r) => setMsg(r.ok ? `pasted into '${name}' - i to keep typing, Enter to attach` : r.error));
-  }, { isActive: mode.kind === "keys" || mode.kind === "list" || mode.kind === "send" || mode.kind === "new-name" || mode.kind === "new-id" || mode.kind === "group-name" });
+  }, { isActive: mode.kind === "keys" || (mode.kind === "list" && tab !== "pipeline") || mode.kind === "send" || mode.kind === "new-name" || mode.kind === "new-id" || mode.kind === "group-name" });
 
   useInput((ch, key) => {
     if (mode.kind === "keys") return; // everything goes to the session

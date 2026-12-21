@@ -13,9 +13,10 @@ export const RUNNER_LOG = () => path.join(PIPE_DIR(), "runner.log");
 /**
  * queued: waiting for the runner. running: in a stage. awaiting: at a human stage, waiting for you.
  * needs-you: stopped (a limit was reached, an agent was blocked, a merge failed); retry or reject it.
+ * asking: an agent asked you something (an outcome in questions:); `answer` runs the same stage again with it.
  * merged / done / rejected: finished.
  */
-export type TaskStatus = "queued" | "running" | "awaiting" | "needs-you" | "merged" | "done" | "rejected";
+export type TaskStatus = "queued" | "running" | "awaiting" | "asking" | "needs-you" | "merged" | "done" | "rejected";
 export const FINISHED: TaskStatus[] = ["merged", "done", "rejected"];
 
 export interface Check { cmd: string; ok: boolean; ms: number; tail: string }
@@ -39,6 +40,11 @@ export interface Task {
   /** The project folder (a git repository for worktree pipelines). */
   project: string;
   pipeline: string;
+  /**
+   * The account its sessions run under, fixed when it was queued (`default`: the default login), so a pipeline
+   * changed later does not move a task in progress. Absent in tasks queued before it existed: they use the pipeline's.
+   */
+  account?: string;
   inputs: Record<string, string | string[]>;
   status: TaskStatus;
   /** Index of the current top-level stage. */
@@ -65,7 +71,7 @@ export interface Task {
   cost: number;
   /** USD per session. */
   costs: Record<string, number>;
-  /** Why the task stopped, when it needs you. */
+  /** Why the task stopped, when it needs you; the agent's questions, when it is asking. */
   message?: string;
   /** Permission prompts denied so far, per stage. */
   denials: Record<string, number>;
@@ -81,6 +87,12 @@ export function readTask(id: string): Task | null {
   } catch {
     return null;
   }
+}
+
+/** The account a task's sessions run under; undefined is the default login. */
+export function taskAccount(t: Task, pipelineAccount: string | undefined): string | undefined {
+  const a = t.account ?? pipelineAccount;
+  return a && a !== "default" ? a : undefined;
 }
 
 export function writeTask(t: Task): void {
@@ -105,10 +117,10 @@ export function listTasks(): Task[] {
   return names.map((f) => readTask(f.slice(0, -5))).filter((t): t is Task => !!t).sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export function newTask(id: string, project: string, pipeline: string, inputs: Task["inputs"]): Task {
+export function newTask(id: string, project: string, pipeline: string, inputs: Task["inputs"], account?: string): Task {
   const now = Date.now();
   return {
-    id, project, pipeline, inputs, status: "queued", stage: 0, visits: {}, gotos: {}, feedback: null, results: {},
+    id, project, pipeline, ...(account ? { account } : {}), inputs, status: "queued", stage: 0, visits: {}, gotos: {}, feedback: null, results: {},
     history: [{ t: now, text: `queued (pipeline ${pipeline})` }], sessions: {}, flags: [], cost: 0, costs: {}, denials: {},
     createdAt: now, updatedAt: now,
   };

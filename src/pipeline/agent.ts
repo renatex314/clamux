@@ -100,12 +100,33 @@ export interface TurnOptions {
   maxDenials: number;
   /** Called with the screen of each permission prompt the runner denies. */
   onDenial?: (screen: string, count: number) => void;
+  /**
+   * How the stage's agent asks you something: its outcome key and the outcome. With it, a question menu on screen
+   * (AskUserQuestion) is closed and the agent is told to put its questions in its reply instead; not a denial.
+   */
+  question?: { key: string; outcome: string };
+  /** Called with the screen of each question menu closed that way. */
+  onQuestionMenu?: (screen: string) => void;
   signal?: AbortSignal;
 }
 
 const DENIED =
   "[clamux pipeline] That action was denied: this pipeline stage doesn't allow it. Continue the task without it. " +
   'If the task can\'t be finished without it, end your reply with the JSON block and "status": "blocked", saying why.';
+
+const askInReply = (q: { key: string; outcome: string }) =>
+  "[clamux pipeline] Nobody can answer menus in this pipeline stage, so that question was closed (it was not declined). " +
+  `Stop here and end your reply with the JSON block: "${q.key}": "${q.outcome}", and your questions in "summary", ` +
+  "numbered, one line each, with the options and your recommendation. The person's answers come back to you in this session.";
+
+/** A question menu (AskUserQuestion) rather than a permission prompt: the hook names the tool, else the screen. */
+export function isQuestionMenu(screen: string, tool: string | null | undefined): boolean {
+  if (tool === "AskUserQuestion") return true;
+  return !/Do you want to/i.test(screen) && /Enter to select/i.test(screen) && /Esc to cancel/i.test(screen);
+}
+
+/** At most this many question menus per turn are turned into a reply; after that they count as denials. */
+const MAX_MENUS = 3;
 
 /**
  * Sends a prompt and waits until the agent finishes the turn. Permission prompts are denied (Escape) and the
@@ -114,6 +135,7 @@ const DENIED =
 export async function turn(cx: Clamux, name: string, prompt: string, opts: TurnOptions): Promise<{ answer: string | null; denials: number }> {
   const deadline = Date.now() + opts.timeoutMs;
   let denials = 0;
+  let menus = 0;
   cx.markRead(name);
   let sentAt = Date.now() / 1000;
   await cx.send(name, prompt, { force: true });
@@ -137,14 +159,20 @@ export async function turn(cx: Clamux, name: string, prompt: string, opts: TurnO
     }
     if (s.state === "waiting") {
       const screen = await cx.screen(name).catch(() => "");
-      denials++;
-      opts.onDenial?.(screen, denials);
-      if (denials > opts.maxDenials) throw new StageError("denials", `the agent asked for permission ${denials} times; the last prompt:\n${lastLines(screen, 12)}`);
+      const menu = !!opts.question && menus < MAX_MENUS && isQuestionMenu(screen, readStatus(name)?.tool);
+      if (menu) {
+        menus++;
+        opts.onQuestionMenu?.(screen);
+      } else {
+        denials++;
+        opts.onDenial?.(screen, denials);
+        if (denials > opts.maxDenials) throw new StageError("denials", `the agent asked for permission ${denials} times; the last prompt:\n${lastLines(screen, 12)}`);
+      }
       await cx.press(name, "Escape");
       await sleep(1500);
       cx.markRead(name);
       sentAt = Date.now() / 1000;
-      await cx.send(name, DENIED, { force: true });
+      await cx.send(name, menu ? askInReply(opts.question!) : DENIED, { force: true });
       started = false;
     }
   }

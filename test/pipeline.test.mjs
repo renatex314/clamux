@@ -184,4 +184,178 @@ describe("clamux pipeline", () => {
     assert.match(list, /✓ t +implement → checks → review → approve/);
     assert.match(list, /✓ code-change/);
   });
+
+  test("a pipeline with dir: puts its tasks in that folder and refuses another", async () => {
+    const userDir = path.join(tmp, ".clamux/pipelines");
+    fs.mkdirSync(userDir, { recursive: true });
+    const pinned = (dir) => `name: pinned\ndir: ${JSON.stringify(dir)}\ninputs:\n  goal: text\nstages:\n  - id: approve\n    type: human\n`;
+    try {
+      // ~ is the home folder; a folder that does not exist, or a relative one, is an error.
+      const missing = path.join(tmp, "nope.yaml");
+      fs.writeFileSync(missing, pinned("~/no-such-folder"));
+      assert.match(await clamuxFails("pipeline", "check", missing), /dir "~\/no-such-folder" is not an existing folder/);
+      fs.writeFileSync(missing, pinned("relative/folder"));
+      assert.match(await clamuxFails("pipeline", "check", missing), /must be an absolute path/);
+      fs.writeFileSync(missing, pinned(`~/${path.basename(proj)}`));
+      assert.match(await clamux("pipeline", "check", missing), /✓ pinned/);
+
+      // A user pipeline pinned to proj, used from the home folder (the cwd of these commands).
+      fs.writeFileSync(path.join(userDir, "pinned.yaml"), pinned(`~/${path.basename(proj)}`));
+      assert.match(await clamux("pipeline", "pipelines"), new RegExp(`runs in ${proj.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}`));
+      await clamux("pipeline", "new", "d1", "-p", "pinned", "--goal", "x");
+      assert.equal(task("d1").project, proj);
+      // The same folder given explicitly is fine; another one is refused, from new, add and a file's dir.
+      await clamux("pipeline", "new", "d2", "-p", "pinned", "--dir", proj);
+      assert.equal(task("d2").project, proj);
+      assert.match(await clamuxFails("pipeline", "new", "d3", "-p", "pinned", "--dir", tmp), /runs only in .*\(its dir:\)/);
+      const file = path.join(tmp, "d3.yaml");
+      fs.writeFileSync(file, "pipeline: pinned\n");
+      await clamux("pipeline", "add", file);
+      assert.equal(task("d3").project, proj);
+      fs.writeFileSync(path.join(tmp, "d4.yaml"), "pipeline: pinned\ndir: .\n");
+      assert.match(await clamuxFails("pipeline", "add", path.join(tmp, "d4.yaml")), /runs only in/);
+      assert.equal(fs.existsSync(path.join(tmp, ".clamux/pipeline/tasks/d4.json")), false);
+    } finally {
+      for (const id of ["d1", "d2", "d3"]) await clamux("pipeline", "rm", id).catch(() => {});
+      fs.rmSync(path.join(userDir, "pinned.yaml"), { force: true });
+    }
+  });
+
+  test("a task runs under the account it was queued with, not the pipeline's", async () => {
+    const accounts = path.join(tmp, ".clamux/accounts.json");
+    const dirOf = (n) => path.join(tmp, `acc-${n}`);
+    for (const n of ["work", "other"]) fs.mkdirSync(dirOf(n), { recursive: true });
+    fs.mkdirSync(path.dirname(accounts), { recursive: true });
+    fs.writeFileSync(accounts, JSON.stringify({ work: { dir: dirOf("work") }, other: { dir: dirOf("other") }, dev: { agent: "codex", dir: dirOf("dev") } }));
+    const pipe = path.join(proj, ".clamux/pipelines/acct.yaml");
+    fs.writeFileSync(pipe, "name: acct\naccount: other\ninputs:\n  goal: text\nstages:\n  - id: implement\n    type: agent\n    prompt: \"Do {{goal}}\"\n  - id: approve\n    type: human\n");
+    try {
+      setFake({ "implement.write": "acct" });
+      await clamux("pipeline", "new", "a1", "-p", "acct", "--dir", proj, "--goal", "g", "--account", "work");
+      assert.equal(task("a1").account, "work");
+      // The pipeline's account: changing later does not move the task.
+      fs.writeFileSync(pipe, fs.readFileSync(pipe, "utf8").replace("account: other", "account: nope"));
+      await clamux("pipeline", "run", "--until-idle");
+      const t = task("a1");
+      assert.equal(t.status, "awaiting", t.message);
+      const saved = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/saved/a1-implement.json"), "utf8"));
+      assert.equal(saved.account, "work");
+      // Its folder was trusted in that account's config, not the default one.
+      const trusted = JSON.parse(fs.readFileSync(path.join(dirOf("work"), ".claude.json"), "utf8"));
+      assert.equal(trusted.projects[fs.realpathSync(t.worktree)].hasTrustDialogAccepted, true);
+      assert.match(await clamux("pipeline", "show", "a1"), /^account +work$/m);
+      assert.match(await clamux("pipeline", "ls"), /a1 .* work /);
+
+      // Without --account it takes the pipeline's; "default" is the default login; an unknown one (or another
+      // agent's) is refused with the list.
+      fs.writeFileSync(pipe, fs.readFileSync(pipe, "utf8").replace("account: nope", "account: other"));
+      await clamux("pipeline", "new", "a2", "-p", "acct", "--dir", proj);
+      assert.equal(task("a2").account, "other");
+      await clamux("pipeline", "new", "a3", "-p", "acct", "--dir", proj, "-A", "default");
+      assert.equal(task("a3").account, "default");
+      for (const bad of ["nope", "dev"]) {
+        assert.match(await clamuxFails("pipeline", "new", "a4", "-p", "acct", "--dir", proj, "-A", bad), new RegExp(`no account "${bad}"; the accounts are: default, other, work`));
+      }
+      const file = path.join(tmp, "a4.yaml");
+      fs.writeFileSync(file, `pipeline: acct\ndir: ${JSON.stringify(proj)}\naccount: work\n`);
+      await clamux("pipeline", "add", file);
+      assert.equal(task("a4").account, "work");
+      fs.writeFileSync(file, `id: a5\npipeline: acct\ndir: ${JSON.stringify(proj)}\naccount: nope\n`);
+      assert.match(await clamuxFails("pipeline", "add", file), /no account "nope"/);
+    } finally {
+      for (const id of ["a1", "a2", "a3", "a4"]) await clamux("pipeline", "rm", id).catch(() => {});
+      fs.rmSync(pipe, { force: true });
+      fs.rmSync(accounts, { force: true });
+    }
+  });
+  test("an agent that asks waits for your answer; the same stage and session go on with it", async () => {
+    const pipe = path.join(proj, ".clamux/pipelines/ask.yaml");
+    fs.writeFileSync(pipe, "name: ask\ninputs:\n  goal: text\nstages:\n  - id: implement\n    type: agent\n    keepSession: false\n" +
+      "    prompt: \"Do {{goal}}{{#feedback}} FEEDBACK: {{feedback}}{{/feedback}}\"\n    goto: [{ on: reject, to: implement, max: 3 }]\n  - id: approve\n    type: human\n");
+    try {
+      setFake({
+        "implement.jsonl": [
+          { status: "pergunta", summary: "1. tabs or spaces? a) tabs b) spaces (I recommend a)\n2. rename it? a) yes b) no" },
+          { status: "question", summary: "3. one more? a) yes b) no" },
+          { status: "done", summary: "did it" },
+        ].map((j) => JSON.stringify(j)).join("\n") + "\n",
+      });
+      await clamux("pipeline", "new", "q1", "-p", "ask", "--dir", proj, "--goal", "g");
+      await clamux("pipeline", "run", "--until-idle");
+      let t = task("q1");
+      assert.equal(t.status, "asking", t.message);
+      assert.equal(t.message, "1. tabs or spaces? a) tabs b) spaces (I recommend a)\n2. rename it? a) yes b) no");
+      assert.match(await clamux("pipeline", "ls"), /q1 .*\? asks you/);
+      assert.match(await clamux("pipeline", "status"), /1 asking you/);
+      const shown = await clamux("pipeline", "show", "q1");
+      assert.match(shown, /questions for you \(implement\)\n  1\. tabs or spaces\?.*\n  2\. rename it\?/);
+      assert.match(shown, /clamux pipeline answer q1 -m/);
+      assert.match(shown, /\? implement/);
+      // Only a task that asks can be answered; an empty answer is refused.
+      assert.match(await clamuxFails("pipeline", "answer", "q1", "-m", "  "), /the answer is empty/);
+
+      await clamux("pipeline", "answer", "q1", "-m", "1: a\n2: b");
+      t = task("q1");
+      assert.equal(t.status, "queued");
+      assert.equal(t.stage, 0);
+      assert.deepEqual(t.gotos, {});
+      assert.equal(t.feedback, "You asked:\n1. tabs or spaces? a) tabs b) spaces (I recommend a)\n2. rename it? a) yes b) no\n\nThe user (a person) answered:\n1: a\n2: b");
+      assert.equal(t.history.at(-1).text, "answered: 1: a · 2: b");
+      assert.equal(t.history.at(-1).stage, "implement");
+      await clamux("pipeline", "run", "--until-idle");
+      t = task("q1");
+      // Asked again: the session was kept (keepSession: false notwithstanding), so its second reply is the next one.
+      assert.equal(t.status, "asking", t.message);
+      assert.equal(t.message, "3. one more? a) yes b) no");
+      assert.match(prompts(), /--- implement 2\nDo g FEEDBACK: You asked:\n1\. tabs or spaces\?[^]*The user \(a person\) answered:\n1: a\n2: b/);
+
+      // From a file this time.
+      const file = path.join(tmp, "answer.txt");
+      fs.writeFileSync(file, "3: b\r\n");
+      await clamux("pipeline", "answer", "q1", "-F", file);
+      await clamux("pipeline", "run", "--until-idle");
+      t = task("q1");
+      assert.equal(t.status, "awaiting", t.message);
+      assert.equal(t.visits.implement, 3);
+      assert.deepEqual(t.gotos, {});
+      assert.match(prompts(), /--- implement 3\nDo g FEEDBACK: You asked:\n3\. one more\?[^]*answered:\n3: b\n/);
+      // Not asking anymore: refused, and so is a task that never asked.
+      assert.match(await clamuxFails("pipeline", "answer", "q1", "-m", "x"), /'q1' is awaiting; only a task whose agent asked you something can be answered/);
+      // keepSession: false: once it stopped asking, the session went.
+      assert.doesNotMatch(await clamux("ls"), /q1-implement/);
+    } finally {
+      await clamux("pipeline", "rm", "q1").catch(() => {});
+      fs.rmSync(pipe, { force: true });
+    }
+  });
+
+  test("a question menu on screen is closed and becomes a question, not a denial; questions: is checked", async () => {
+    const pipe = path.join(proj, ".clamux/pipelines/menu.yaml");
+    fs.writeFileSync(pipe, "name: menu\nquestions: [ask-me]\ninputs:\n  goal: text\nstages:\n  - id: implement\n    type: agent\n    prompt: \"Do {{goal}}\"\n  - id: approve\n    type: human\n");
+    try {
+      setFake({ "implement.menu": "", "implement.jsonl": '{"status":"ask-me","summary":"1. a or b?"}\n' });
+      await clamux("pipeline", "new", "q2", "-p", "menu", "--dir", proj, "--goal", "g");
+      await clamux("pipeline", "run", "--until-idle");
+      const t = task("q2");
+      assert.equal(t.status, "asking", t.message);
+      assert.equal(t.message, "1. a or b?");
+      assert.equal(t.denials.implement, 0);
+      assert.ok(t.history.some((e) => /closed a question menu/.test(e.text)));
+      assert.match(prompts(), /Nobody can answer menus[^]*"status": "ask-me"/);
+
+      const bad = path.join(tmp, "bad-q.yaml");
+      fs.writeFileSync(bad, "name: badq\nquestions: [done]\nstages:\n  - id: a\n    type: agent\n    prompt: p\n    goto: [{ on: pergunta, to: a, max: 1 }]\n" +
+        "  - id: b\n    type: agent\n    prompt: p\n    questions: [huh]\n    goto: [{ on: huh, to: a, max: 1 }]\n  - id: c\n    type: human\n    questions: x\n");
+      const out = await clamuxFails("pipeline", "check", bad);
+      assert.match(out, /pipeline: questions: "done" is a success outcome/);
+      assert.match(out, /stage "b": goto on "huh", which is in questions:/);
+      assert.match(out, /stage "c": questions: only agent and parallel stages ask/);
+      assert.doesNotMatch(out, /stage "a": goto on/);
+      fs.writeFileSync(bad, "name: okq\nstages:\n  - id: a\n    type: agent\n    prompt: p\n    goto: [{ on: pergunta, to: a, max: 1 }]\n");
+      assert.match(await clamuxFails("pipeline", "check", bad), /stage "a": goto on "pergunta", which is in questions:/);
+    } finally {
+      await clamux("pipeline", "rm", "q2").catch(() => {});
+      fs.rmSync(pipe, { force: true });
+    }
+  });
 });

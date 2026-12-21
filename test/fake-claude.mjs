@@ -71,7 +71,7 @@ async function* bracketedPrompts() {
 // the replies in order (the last one repeats); <stage>.write, if there, is written to fake-<stage>.txt in the folder.
 function pipelineReply(prompt) {
   const m = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(prompt);
-  const retry = prompt.startsWith("[clamux pipeline] Your reply did not end");
+  const retry = prompt.startsWith("[clamux pipeline] Your reply did not end") || prompt.startsWith("[clamux pipeline] Nobody can answer menus");
   if (!m && !retry) return null;
   const stage = m ? m[1] : lastStage;
   lastStage = stage;
@@ -92,8 +92,23 @@ function pipelineReply(prompt) {
 let lastStage = "";
 const counts = {};
 
+// $HOME/fake-pipeline/<stage>.menu: the first prompt of that stage opens a question menu (AskUserQuestion) and
+// waits, like Claude Code, instead of replying.
+const menus = new Set();
+function pipelineMenu(prompt) {
+  const m = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(prompt);
+  if (!m || menus.has(m[1]) || !fs.existsSync(path.join(process.env.HOME ?? ".", "fake-pipeline", `${m[1]}.menu`))) return false;
+  menus.add(m[1]);
+  lastStage = m[1];
+  console.log("☐ Approach\nWhich one?\n❯ 1. a\n  2. b\nEnter to select · ↑/↓ to navigate · Esc to cancel");
+  hook("PermissionRequest", { tool_name: "AskUserQuestion" });
+  return true;
+}
+
 const prompts = process.env.FAKE_BRACKETED === "1" ? bracketedPrompts() : readline.createInterface({ input: process.stdin });
-for await (const line of prompts) {
+for await (const raw of prompts) {
+  // The Escape that closed a menu arrives in front of the next prompt.
+  const line = raw.replace(/^\x1b+/, "");
   // Slash commands clamux types during a handoff: /clear starts a new conversation (SessionStart, source "clear"),
   // whose hook output is saved next to the transcript for the test to read; /model only answers.
   if (line.trim() === "/clear") {
@@ -112,6 +127,7 @@ for await (const line of prompts) {
   }
   log("user", line);
   hook("PreToolUse");
+  if (pipelineMenu(line)) continue;
   log("assistant", [{ type: "text", text: "thinking out loud" }, { type: "tool_use", name: "Bash" }]);
   log("user", [{ type: "tool_result", content: "ok" }]);
   await sleep(Number(process.env.FAKE_WORK_MS ?? 1000));
