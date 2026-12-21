@@ -46,6 +46,9 @@ export function deniedAction(screen: string): string {
   return ask >= 0 ? lines[ask]! : "a permission prompt";
 }
 
+/** Feedback still waiting for an agent, then the new one: neither is lost. */
+const joinFeedback = (pending: string | null, next: string) => (pending?.trim() ? `${pending.trimEnd()}\n\n${next}` : next);
+
 /** Feedback for the stage a goto sends the task back to. */
 function feedbackFrom(stage: Stage, r: StageResult): string {
   if (stage.type === "run") {
@@ -431,7 +434,8 @@ export class Runner {
       return needsYou(t, `${stage.id} ended with "${r.outcome}" again; going back to ${g.to} has reached its limit (${g.max})`, stage.id);
     }
     t.gotos[key] = used + 1;
-    t.feedback = feedbackFrom(stage, r);
+    // An agent stage has consumed its feedback by now; a run stage has not (a retry note given at it, say).
+    t.feedback = joinFeedback(t.feedback, feedbackFrom(stage, r));
     t.stage = p.stages.findIndex((s) => s.id === g.to);
     this.log(t, `${r.outcome} → back to ${g.to} (${used + 1}/${g.max})`, stage.id);
   }
@@ -576,18 +580,36 @@ export function answerTask(id: string, text: string): ActionResult {
   return ok(`↻ ${id} answered; ${stage?.id ?? "its stage"} goes on with your answer`);
 }
 
-/** Runs the stage a stopped task stopped at again. */
-export function retryTask(id: string): ActionResult {
+/**
+ * The feedback a retry note becomes: why the stage stopped (a new session does not know) and the note. `stage` names
+ * the stage when it runs no agent, as the note is then read by an agent of a later (or earlier) one.
+ */
+export const retryFeedback = (message: string, note: string, stage?: string) =>
+  `${stage ? `The stage "${stage}"` : "This stage"} stopped before: ${message}\n\n` +
+  (stage ? "A person had it run again (not a rejection), with this note:" : "A person asks you to try again (a new attempt at the same stage, not a rejection), with this note:") +
+  `\n${note}`;
+
+/**
+ * Runs the stage a stopped task stopped at again. A note goes to its agent as feedback, after any feedback it has not
+ * consumed yet; at a stage without an agent (checks) it waits for the next agent that runs.
+ */
+export function retryTask(id: string, note = ""): ActionResult {
   const t = readTask(id);
   if (!t) return no(`no task '${id}'`);
   if (t.status !== "needs-you" && t.status !== "asking") return no(`'${id}' is ${t.status}; only a stopped task (needs-you) can be retried`);
+  const text = note.replace(/\r\n?/g, "\n").trim();
+  const p = text ? findPipeline(t.project, t.pipeline) : null;
+  const stage = p && !isBroken(p) ? p.stages[t.stage] : undefined;
+  const noAgent = stage && stage.type !== "agent" && stage.type !== "parallel" ? stage.id : undefined;
+  if (text) t.feedback = joinFeedback(t.feedback, retryFeedback(t.message ?? "(no reason recorded)", text, noAgent));
   t.status = "queued";
   t.message = undefined;
   t.denials = {};
   delete t.turns; // a retry runs the stage again from a new prompt
-  logEvent(t, "retry");
+  logEvent(t, text ? `retry: ${text.replace(/\s*\n\s*/g, " · ")}` : "retry", text ? stage?.id : undefined);
   writeTask(t);
-  return ok(`↻ ${id} queued again`);
+  if (!text) return ok(`↻ ${id} queued again`);
+  return ok(`↻ ${id} queued again; ${noAgent ? `${noAgent} runs no agent, so your note goes to the next one that runs` : "your note goes to its agent"}`);
 }
 
 /** Deletes a task: its sessions, worktree and branch go too (unless it was merged). */

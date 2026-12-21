@@ -71,7 +71,7 @@ export interface Task {
   visits: Record<string, number>;
   /** Times each goto (`<from>-><to>`) has been taken. */
   gotos: Record<string, number>;
-  /** What the next agent stage should fix: check output, the reviewer's notes, your reject note. */
+  /** What the next agent stage should fix: check output, the reviewer's notes, your reject or retry note. */
   feedback: string | null;
   results: Record<string, StageResult>;
   history: TaskEvent[];

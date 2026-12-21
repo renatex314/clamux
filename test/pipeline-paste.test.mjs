@@ -1,5 +1,5 @@
 // A paste on the pipeline tab of the real dashboard (in a pty, read back through a headless terminal): it goes to the
-// field being typed in (the new-task form, the reject note, the answer), on one line, and never to the session selected on the
+// field being typed in (the new-task form, the reject and retry notes, the answer), on one line, and never to the session selected on the
 // sessions tab. Outside a field it does nothing.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -141,6 +141,60 @@ describe("pipeline tab: paste", () => {
     await sessionUntouched();
     await press("\x1b");
     await waitFor((s) => !s.includes("answer ›"), "the answer closed");
+  });
+
+  const taskFile = path.join(tmp, ".clamux", "pipeline", "tasks", "t1.json");
+  const readTask = () => JSON.parse(fs.readFileSync(taskFile, "utf8"));
+  const stopTask = async (message, more = "") => {
+    fs.writeFileSync(taskFile, JSON.stringify({ ...readTask(), status: "needs-you", message: message + more, feedback: null, updatedAt: Date.now() }));
+    await waitFor((s) => s.includes(message), "the stopped task");
+  };
+
+  test("R on a stopped task asks for a note, takes a paste, and esc leaves the task as it was", async () => {
+    await stopTask("impl: no reply");
+    await press("R");
+    await waitFor((s) => s.includes("note ›") && s.includes("impl: no reply") && /⏎ retry\s+esc cancel/.test(s), "the retry note");
+    await press(paste("primeira\r\nsegunda"));
+    await waitFor((s) => s.includes("note › primeira segunda"), "the pasted note");
+    await sessionUntouched();
+    await press("\x1b");
+    await waitFor((s) => !s.includes("note ›"), "the note closed");
+    assert.equal(readTask().status, "needs-you");
+    assert.equal(readTask().feedback, null);
+  });
+
+  test("a long retry note wraps and stays whole on screen, under a long reason", async () => {
+    await stopTask("impl: it ended with", Array.from({ length: 30 }, (_, i) => `\nreason ${i}`).join(""));
+    await press("R");
+    await press(paste(`${"palavra ".repeat(30)}FIM`));
+    await waitFor((s) => s.includes("note ›") && s.includes("FIM"), "the end of the long note");
+    await press("\x1b");
+  });
+
+  test("⏎ sends the retry note to the task; an empty one is a plain retry", async () => {
+    await stopTask("impl: parou");
+    await press("R");
+    await waitFor((s) => s.includes("note ›"), "the retry note");
+    await press("tente de novo");
+    await press("\r");
+    await waitFor((s) => s.includes("t1 queued again; your note"), "the answer");
+    let t = readTask();
+    assert.equal(t.status, "queued");
+    assert.match(t.feedback, /^This stage stopped before: impl: parou\n[^]*with this note:\ntente de novo$/);
+
+    // Not stopped any more: the refusal, and no note.
+    await press("R");
+    await waitFor((s) => s.includes("only a stopped task (needs-you) can be retried"), "the refusal");
+    assert.doesNotMatch(text(), /note ›/);
+
+    await stopTask("impl: outra vez");
+    await press("R");
+    await waitFor((s) => s.includes("note ›"), "the retry note");
+    await press("\r");
+    await waitFor(() => readTask().status === "queued", "the plain retry");
+    t = readTask();
+    assert.equal(t.feedback, null);
+    assert.equal(t.history.at(-1).text, "retry");
   });
 
   test("a field of the new-task form takes the paste", async () => {

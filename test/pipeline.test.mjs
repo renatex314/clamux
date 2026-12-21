@@ -192,6 +192,86 @@ describe("clamux pipeline", () => {
     assert.equal(t.visits.review, 3);
   });
 
+  test("a retry note reaches the same stage's agent with the reason it stopped; pending feedback is kept", async (t) => {
+    t.after(() => clamux("pipeline", "rm", "rn1").catch(() => {}));
+    // The review sends it back; the implementer then never gives its JSON: it stops with that feedback not consumed.
+    setFake({
+      "implement.write": "r",
+      "implement.jsonl": '{"status":"done","summary":"one"}\n"none"\n',
+      "review.jsonl": '{"verdict":"CHANGES","summary":"rename the function"}\n{"verdict":"APPROVE","summary":"ok"}\n',
+    });
+    await clamux("pipeline", "new", "rn1", "-p", "t", "--dir", proj, "--goal", "g");
+    await clamux("pipeline", "run", "--until-idle");
+    let s = task("rn1");
+    assert.equal(s.status, "needs-you");
+    assert.match(s.message, /^implement: /);
+    assert.match(s.feedback, /rename the function/);
+    const { stage, gotos, message } = s;
+
+    assert.match(await clamux("pipeline", "retry", "rn1", "-m", "end with the JSON\nplease"), /rn1 queued again; your note goes to its agent/);
+    s = task("rn1");
+    assert.equal(s.stage, stage);
+    assert.deepEqual(s.gotos, gotos);
+    assert.equal(s.feedback, `review said:\nrename the function\n\nThis stage stopped before: ${message}\n\n` +
+      "A person asks you to try again (a new attempt at the same stage, not a rejection), with this note:\nend with the JSON\nplease");
+    assert.equal(s.history.at(-1).text, "retry: end with the JSON · please");
+    assert.equal(s.history.at(-1).stage, "implement");
+    assert.match(await clamux("pipeline", "show", "rn1"), /retry: end with the JSON · please/);
+    assert.match(await clamuxFails("pipeline", "retry", "rn1", "-m", "again"), /only a stopped task \(needs-you\) can be retried/);
+
+    setFake({ "implement.write": "r2" });
+    await clamux("pipeline", "run", "--until-idle");
+    s = task("rn1");
+    assert.equal(s.status, "awaiting", s.message);
+    assert.equal(s.feedback, null);
+    const got = promptsOf("rn1").filter((p) => p.startsWith("implement")).at(-1);
+    assert.match(got, /FEEDBACK: review said:\nrename the function\n\nThis stage stopped before: implement: [^]*with this note:\nend with the JSON\nplease/);
+    assert.doesNotMatch(promptsOf("rn1").at(-1), /with this note/); // consumed: the review does not get it
+  });
+
+  test("a retry note reaches a prompt without {{feedback}}, in round 1 too; without a note nothing is added", async (t) => {
+    t.after(() => clamux("pipeline", "rm", "rn2").catch(() => {}));
+    setFake({ "implement.jsonl": '{"status":"blocked","summary":"no key"}\n' });
+    await clamux("pipeline", "new", "rn2", "-p", "nf", "--dir", proj, "--goal", "the thing");
+    // Stopped before any stage ran, as when the workspace cannot be prepared: the retry is the stage's round 1.
+    const file = path.join(tmp, ".clamux/pipeline/tasks/rn2.json");
+    fs.writeFileSync(file, JSON.stringify({ ...task("rn2"), status: "needs-you", message: "could not prepare the workspace: x" }));
+    await clamux("pipeline", "retry", "rn2", "-m", "fixed the folder");
+    await clamux("pipeline", "run", "--until-idle");
+    let s = task("rn2");
+    assert.equal(s.status, "needs-you");
+    assert.equal(s.visits.implement, 1);
+    assert.match(promptsOf("rn2")[0], /Do the thing\s+## Feedback from the previous round\s+This stage stopped before: could not prepare the workspace: x\s[^]*with this note:\nfixed the folder/);
+
+    assert.match(await clamux("pipeline", "retry", "rn2"), /^↻ rn2 queued again\s*$/);
+    assert.equal(task("rn2").feedback, null);
+    assert.equal(task("rn2").history.at(-1).text, "retry");
+    await clamux("pipeline", "run", "--until-idle");
+    s = task("rn2");
+    assert.equal(s.visits.implement, 2);
+    assert.doesNotMatch(promptsOf("rn2").at(-1), /Feedback from|stopped before/);
+  });
+
+  test("a retry note at a checks stage goes to the next agent, next to the check that failed", async (t) => {
+    t.after(() => clamux("pipeline", "rm", "rn3").catch(() => {}));
+    fs.writeFileSync(path.join(proj, ".clamux/pipelines/ck.yaml"), PIPE.replace("name: t", "name: ck").replace("fake-implement.txt", "never-written.txt"));
+    setFake({ "implement.write": "c" });
+    await clamux("pipeline", "new", "rn3", "-p", "ck", "--dir", proj, "--goal", "g");
+    await clamux("pipeline", "run", "--until-idle");
+    let s = task("rn3");
+    assert.equal(s.status, "needs-you");
+    assert.equal(s.stage, 1);
+    assert.match(await clamux("pipeline", "retry", "rn3", "-m", "the file is mine to add"), /checks runs no agent, so your note goes to the next one that runs/);
+    s = task("rn3");
+    assert.equal(s.stage, 1);
+    assert.match(s.feedback, /^The stage "checks" stopped before: checks ended with "fail"/);
+    // One more goto allowed, so the failed check goes back to the implementer: with the note, not instead of it.
+    fs.writeFileSync(path.join(tmp, ".clamux/pipeline/tasks/rn3.json"), JSON.stringify({ ...s, gotos: {} }));
+    await clamux("pipeline", "run", "--until-idle");
+    const got = promptsOf("rn3").filter((p) => p.startsWith("implement")).at(-1);
+    assert.match(got, /with this note:\nthe file is mine to add\n\nThe check `node -e/);
+  });
+
   test("a reply without the JSON block is asked for again", async () => {
     setFake({ "implement.write": "y", "implement.jsonl": '"none"\n{"status":"done","summary":"second try"}\n' });
     await clamux("pipeline", "new", "t4", "-p", "t", "--dir", proj, "--goal", "g");

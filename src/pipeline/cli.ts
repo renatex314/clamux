@@ -37,7 +37,8 @@ export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of a
                                              goes on with your answer (-m -: read it from stdin)
   clamux pipeline reject <id> [-m <note>] [--discard]
                                              send it back with your note, or end it and delete its branch
-  clamux pipeline retry <id>                 run the stage a stopped task stopped at again
+  clamux pipeline retry <id> [-m <note>]     run the stage a stopped task stopped at again; its agent gets your
+                                             note, with the reason it stopped
   clamux pipeline rm <id>                    delete a task, its sessions and its worktree
   clamux pipeline attach <id> [<stage>]      open the session of a stage (detach with Ctrl-b d)
   clamux pipeline run [--parallel N] [--until-idle]
@@ -439,7 +440,8 @@ export async function runPipeline(argv: string[]): Promise<void> {
       return;
     }
     case "retry": {
-      const r = retryTask(rest[0] ?? die("usage: clamux pipeline retry <id>"));
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { message: { type: "string", short: "m" } } });
+      const r = retryTask(positionals[0] ?? die("usage: clamux pipeline retry <id> [-m <note>]"), values.message);
       console.log(r.message);
       if (!r.ok) process.exit(1);
       return;
