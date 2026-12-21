@@ -134,6 +134,9 @@ export class Runner {
         const msg = e instanceof Error ? e.message : String(e);
         const cur = readTask(id);
         if (!cur) return;
+        // The session the stage started (kept after a timeout, so you can look at it) must stay known to the task:
+        // cancel, retry and rm stop sessions by that list.
+        cur.sessions = { ...cur.sessions, ...t.sessions };
         needsYou(cur, `${stage.id}: ${msg}`, stage.id);
         return writeTask(cur);
       }
@@ -273,12 +276,14 @@ export class Runner {
         question: { key: s.outcome, outcome: question },
         onQuestionMenu: () => this.log(t, `closed a question menu; asked the agent to put its questions in the reply ("${question}")`, s.id),
       } : {}),
+      onBackground: (what) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
     });
     let json = answer ? extractJson(answer) : null;
     if (!json || json[s.outcome] === undefined) {
       this.log(t, "no JSON block in the reply; asking for it", s.id);
       const again = await turn(cx, name, `[clamux pipeline] Your reply did not end with the \`\`\`json block. Reply with only that block now, with the key "${s.outcome}" and a "summary".`, {
         timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal,
+        onBackground: (what) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
       });
       answer = again.answer;
       json = answer ? extractJson(answer) : null;

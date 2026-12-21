@@ -451,6 +451,18 @@ describe("usage", () => {
     assert.equal(st().state, "idle");
     assert.equal(st().bg.length, 0);
 
+    // An agent Claude Code sent to the background by itself (no run_in_background in its input) counts too.
+    ev("UserPromptSubmit");
+    ev("PostToolUse", { tool_name: "Agent", tool_use_id: "tu7", tool_input: { prompt: "audit" },
+      tool_response: { status: "async_launched", agentId: "ag7", description: "audit" } });
+    ev("PostToolUse", { tool_name: "Agent", tool_use_id: "tu8", tool_input: { prompt: "quick" }, tool_response: { status: "completed", content: [] } });
+    ev("Stop");
+    assert.equal(st().state, "working");
+    assert.deepEqual(st().bg.map((t) => t.task), ["ag7"]);
+    notify("ag7", "tu7", "completed");
+    ev("Stop");
+    assert.equal(st().state, "idle");
+
     // TaskStop ends a task even without a notification.
     ev("UserPromptSubmit");
     ev("PostToolUse", { tool_name: "PowerShell", tool_use_id: "tu3", tool_input: { command: "x", run_in_background: true },
