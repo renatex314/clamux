@@ -104,7 +104,7 @@ export function PipelineTab({
   const [pasted, setPasted] = useState(0);
   const setSub = (s: Sub) => {
     setSubState(s);
-    onBusy(s.kind === "reject" || s.kind === "answer" || s.kind === "new" || s.kind === "confirm-rm");
+    onBusy(s.kind === "reject" || s.kind === "answer" || s.kind === "retry" || s.kind === "new" || s.kind === "confirm-rm");
   };
   useEffect(() => {
     const t = setInterval(() => { setTasks(visibleTasks()); setRunner(readRunner()); }, 1000);

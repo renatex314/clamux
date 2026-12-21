@@ -163,6 +163,18 @@ describe("pipeline tab: paste", () => {
     assert.equal(readTask().feedback, null);
   });
 
+  test("q and Tab typed in the retry note stay in it: the dashboard neither quits nor changes tab", async () => {
+    await stopTask("STOPPED-AGAIN");
+    await press("R");
+    await waitFor((s) => s.includes("note ›"), "the retry note");
+    await press("q");
+    await press("\t");
+    await press("x");
+    await waitFor((s) => /note › q\s*x/.test(s), "the note with the q");
+    await press("\x1b");
+    await waitFor((s) => !s.includes("note ›"), "the note closed");
+  });
+
   test("a long retry note wraps and stays whole on screen, under a long reason", async () => {
     await stopTask("impl: it ended with", Array.from({ length: 30 }, (_, i) => `\nreason ${i}`).join(""));
     await press("R");
