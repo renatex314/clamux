@@ -37,6 +37,8 @@ const setFake = (files) => {
   for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(fakeDir, f), text);
 };
 const prompts = () => fs.readFileSync(path.join(tmp, "fake-pipeline-prompts.txt"), "utf8");
+// The prompts a task's agents got, in order (the fake logs each as "--- <stage> <n>" then the prompt).
+const promptsOf = (id) => prompts().split(/^--- /m).filter((p) => p.includes(`task=${id} `));
 
 const proj = path.join(tmp, "proj");
 const PIPE = `name: t
@@ -61,11 +63,24 @@ stages:
     type: human
     goto: [{ on: reject, to: implement, max: 2 }]
 `;
+// A pipeline whose implement prompt does not show {{feedback}}: the runner appends it.
+const PIPE_NF = `name: nf
+inputs:
+  goal: { type: text, required: true }
+stages:
+  - id: implement
+    type: agent
+    prompt: "Do {{goal}}"
+  - id: approve
+    type: human
+    goto: [{ on: reject, to: implement, max: 2 }]
+`;
 
 describe("clamux pipeline", () => {
   before(() => {
     fs.mkdirSync(path.join(proj, ".clamux/pipelines"), { recursive: true });
     fs.writeFileSync(path.join(proj, ".clamux/pipelines/t.yaml"), PIPE);
+    fs.writeFileSync(path.join(proj, ".clamux/pipelines/nf.yaml"), PIPE_NF);
     fs.writeFileSync(path.join(proj, "README.md"), "hi\n");
     git(proj, "init", "-q", "-b", "main");
     git(proj, "-c", "user.email=t@t", "-c", "user.name=t", "add", "-A");
@@ -127,11 +142,38 @@ describe("clamux pipeline", () => {
     assert.equal(t.status, "awaiting", t.message);
     assert.equal(t.visits.implement, 3);
     assert.match(prompts(), /use tabs please/);
+    // The prompt shows {{feedback}} itself, so the note is not appended a second time.
+    const p2 = promptsOf("t2");
+    assert.equal(p2.filter((p) => p.includes("use tabs please")).length, 1);
+    assert.equal(p2.some((p) => /## Feedback from the previous round/.test(p)), false);
 
     const out = await clamux("pipeline", "reject", "t2", "--discard");
     assert.match(out, /rejected/);
     assert.equal(task("t2").status, "rejected");
     assert.equal(git(proj, "branch", "--list", "pipeline/t2"), "");
+  });
+
+  test("a note sent to a prompt without {{feedback}} is appended in its own section; none without feedback", async (t) => {
+    // Its own id, cleaned up here: the ids t6+ belong to other tests (merged from other branches).
+    t.after(() => clamux("pipeline", "rm", "fb-auto").catch(() => {}));
+    setFake({ "implement.write": "nf" });
+    await clamux("pipeline", "new", "fb-auto", "-p", "nf", "--dir", proj, "--goal", "do the thing");
+    await clamux("pipeline", "run", "--until-idle");
+    assert.equal(task("fb-auto").status, "awaiting", task("fb-auto").message);
+    let p = promptsOf("fb-auto");
+    assert.equal(p.length, 1);
+    assert.match(p[0], /Do do the thing/);
+    assert.doesNotMatch(p[0], /Feedback from/); // no feedback, no section
+
+    await clamux("pipeline", "reject", "fb-auto", "-m", "use spaces, not tabs\nand keep the header");
+    await clamux("pipeline", "run", "--until-idle");
+    assert.equal(task("fb-auto").status, "awaiting", task("fb-auto").message);
+    p = promptsOf("fb-auto");
+    assert.equal(p.length, 2);
+    assert.match(p[1], /Do do the thing\s+## Feedback from the previous round\s+Your reviewer \(a person\) rejected it:\s+use spaces, not tabs/);
+    assert.match(p[1], /and keep the header/);
+    assert.equal(p[1].split("## Feedback from the previous round").length, 2);
+    await clamux("pipeline", "rm", "fb-auto");
   });
 
   test("a goto past its limit stops the task for you; retry runs the stage again", async () => {
@@ -389,5 +431,14 @@ describe("clamux pipeline", () => {
       await clamux("pipeline", "rm", "q2").catch(() => {});
       fs.rmSync(pipe, { force: true });
     }
+  });
+
+  test("check notes stages that get feedback without showing {{feedback}}, and still passes", async () => {
+    const nf = await clamux("pipeline", "check", path.join(proj, ".clamux/pipelines/nf.yaml"));
+    assert.match(nf, /✓ nf/);
+    assert.match(nf, /note: stage "implement" gets feedback \(approve on reject\) but its prompt has no \{\{feedback\}\}: it is appended at the end/);
+    const t = await clamux("pipeline", "check", path.join(proj, ".clamux/pipelines/t.yaml"));
+    assert.match(t, /✓ t/);
+    assert.doesNotMatch(t, /note:/);
   });
 });

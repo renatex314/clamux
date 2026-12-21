@@ -4,7 +4,7 @@ import { limitStatus } from "../usage/limits.js";
 import { transcriptCost } from "../usage/scan.js";
 import { StageError, agentArgs, ensureTrusted, extractJson, lastLines, replyFooter, turn, waitReady } from "./agent.js";
 import {
-  findPipeline, isBroken, isQuestion, isSuccess, render, stageQuestions, type AgentStage, type Pipeline, type Stage, type Vars,
+  findPipeline, isBroken, isQuestion, isSuccess, stagePrompt, stageQuestions, type AgentStage, type Pipeline, type Stage, type Vars,
 } from "./defs.js";
 import {
   changes, commitAll, currentBranch, ensureWorktree, git, isRepo, mergeInto, removeWorktree, run, scopeFlags,
@@ -249,7 +249,7 @@ export class Runner {
     const name = sessionName(t.id, s.id);
     t.sessions[s.id] = name;
     if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
-    const prompt = render(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
+    const prompt = stagePrompt(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
     const cx = this.cx;
     // After a question the session was kept (even without keepSession), so the answer lands where it was asked.
     const asked = isQuestion(p, top, t.results[s.id]?.outcome);
