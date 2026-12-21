@@ -2,7 +2,7 @@ import { Clamux } from "../client.js";
 import { readGroups, setGroup } from "../sessions.js";
 import { limitStatus } from "../usage/limits.js";
 import { transcriptCost } from "../usage/scan.js";
-import { StageError, agentArgs, ensureTrusted, extractJson, lastLines, replyFooter, turn, waitReady } from "./agent.js";
+import { StageError, agentArgs, awaitTurn, ensureTrusted, extractJson, lastLines, replyFooter, turn, turnPending, waitReady } from "./agent.js";
 import {
   findPipeline, isBroken, isQuestion, isSuccess, stagePrompt, stageQuestions, type AgentStage, type Pipeline, type Stage, type Vars,
 } from "./defs.js";
@@ -202,8 +202,48 @@ export class Runner {
     ensureTrusted(t.worktree, taskAccount(t, p.account));
   }
 
+  /**
+   * The round of this stage's turns a stopped runner left in progress, when one can be resumed: its result is kept,
+   * or its session still works on it (or finished and was not read). Turns that cannot be resumed are dropped.
+   */
+  private resumableRound(t: Task, stage: Stage): number | null {
+    if (stage.type !== "agent" && stage.type !== "parallel") return null;
+    const agents = stage.type === "parallel" ? stage.stages : [stage];
+    const round = t.visits[stage.id] ?? 0;
+    let any = false;
+    for (const a of agents) {
+      const pt = t.turns?.[a.id];
+      if (!pt) continue;
+      if (pt.round === round && pt.session === sessionName(t.id, a.id) && (pt.result || turnPending(this.cx, pt.session, pt.sentAt))) any = true;
+      else delete t.turns![a.id];
+    }
+    return any && round > 0 ? round : null;
+  }
+
+  private clearTurns(t: Task, stage: Stage): void {
+    if (!t.turns) return;
+    for (const a of stage.type === "parallel" ? stage.stages : [stage]) delete t.turns[a.id];
+    if (!Object.keys(t.turns).length) delete t.turns;
+  }
+
   private async runStage(t: Task, p: Pipeline, stage: Stage): Promise<StageResult> {
-    t.visits[stage.id] = (t.visits[stage.id] ?? 0) + 1;
+    try {
+      const r = await this.stage(t, p, stage);
+      this.clearTurns(t, stage);
+      return r;
+    } catch (e) {
+      // A runner that stops leaves its turns for the next one; anything else ends them (retry starts over).
+      if (!(e instanceof StageError && e.kind === "aborted")) {
+        this.clearTurns(t, stage);
+        writeTask(t);
+      }
+      throw e;
+    }
+  }
+
+  private async stage(t: Task, p: Pipeline, stage: Stage): Promise<StageResult> {
+    const resumed = this.resumableRound(t, stage);
+    if (resumed === null) t.visits[stage.id] = (t.visits[stage.id] ?? 0) + 1;
     const round = t.visits[stage.id]!;
     const start = Date.now();
     if (stage.type === "human") {
@@ -213,7 +253,7 @@ export class Runner {
       writeTask(t);
       return { outcome: "awaiting", at: Date.now(), ms: 0, round };
     }
-    this.log(t, `started (round ${round})`, stage.id);
+    this.log(t, resumed === null ? `started (round ${round})` : `resumed (round ${round}): the runner restarted while it ran`, stage.id);
     writeTask(t);
     if (stage.type === "run") {
       const checks: Check[] = [];
@@ -277,47 +317,66 @@ export class Runner {
     };
   }
 
-  /** One agent of a stage (`top`: the stage itself, or the parallel stage holding it). */
   private async runAgent(t: Task, p: Pipeline, top: Stage, s: AgentStage, round: number): Promise<StageResult> {
-    await this.waitForUsage(t, p);
-    const start = Date.now();
     const name = sessionName(t.id, s.id);
-    t.sessions[s.id] = name;
-    if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
-    const prompt = stagePrompt(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
     const cx = this.cx;
-    // After a question the session was kept (even without keepSession), so the answer lands where it was asked.
-    const asked = isQuestion(p, top, t.results[s.id]?.outcome);
-    const reuse = (s.keepSession || asked) && round > 1;
-    if (!cx.get(name)?.live || !reuse) {
-      await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
-        // A session left over from an earlier attempt: replace it.
-        if (!(e instanceof Error) || !/exists|saved/.test(e.message)) throw e;
-        await cx.kill(name).catch(() => {});
-        try { cx.forget(name); } catch { /* gone */ }
-        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP });
-      });
-    }
-    await waitReady(cx, name);
-    this.log(t, `session ${name}`, s.id);
+    // What a stopped runner left: this agent's result, or its turn still in progress in a live session.
+    const left = t.turns?.[s.id];
+    if (left?.result && left.round === round) return left.result;
+    const resume = left && left.round === round && left.session === name && turnPending(cx, name, left.sentAt) ? left : null;
+    const record = (sentAt: number) => {
+      (t.turns ??= {})[s.id] = { session: name, round, sentAt };
+      writeTask(t);
+    };
+    const onDenial = (screen: string, n: number) => {
+      const what = deniedAction(screen);
+      this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
+    };
     const question = stageQuestions(p, top)[0];
-    let { answer, denials } = await turn(cx, name, prompt, {
-      timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal,
-      onDenial: (screen, n) => {
-        const what = deniedAction(screen);
-        this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
-      },
+    const callbacks = {
       ...(question ? {
         question: { key: s.outcome, outcome: question },
         onQuestionMenu: () => this.log(t, `closed a question menu; asked the agent to put its questions in the reply ("${question}")`, s.id),
       } : {}),
-      onBackground: (what) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
-    });
+      onBackground: (what: string) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
+    };
+    const start = Date.now();
+    let answer: string | null;
+    let denials: number;
+    if (resume) {
+      // No new prompt and no new round: wait for the session to end the turn it is on, then read its reply.
+      this.log(t, `session ${name} still on round ${round}; waiting for its reply`, s.id);
+      const remaining = s.timeout * 60_000 - (Date.now() - resume.sentAt * 1000);
+      ({ answer, denials } = await awaitTurn(cx, name, resume.sentAt, {
+        timeoutMs: Math.max(60_000, remaining), maxDenials: p.maxDenials, signal: this.opts.signal, ...callbacks, onDenial,
+      }));
+    } else {
+      await this.waitForUsage(t, p);
+      t.sessions[s.id] = name;
+      if (!readGroups()[SESSION_GROUP]) setGroup(SESSION_GROUP, {});
+      const prompt = stagePrompt(s.prompt, await this.vars(t, round)) + "\n" + replyFooter(s, t.id);
+      const asked = isQuestion(p, top, t.results[s.id]?.outcome);
+      const reuse = (s.keepSession || asked) && round > 1;
+      if (!cx.get(name)?.live || !reuse) {
+        await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP }).catch(async (e) => {
+          // A session left over from an earlier attempt: replace it.
+          if (!(e instanceof Error) || !/exists|saved/.test(e.message)) throw e;
+          await cx.kill(name).catch(() => {});
+          try { cx.forget(name); } catch { /* gone */ }
+          await cx.create(name, { dir: t.worktree!, claudeArgs: agentArgs(p, s), account: taskAccount(t, p.account) ?? "", notify: false, group: SESSION_GROUP });
+        });
+      }
+      await waitReady(cx, name);
+      this.log(t, `session ${name}`, s.id);
+      ({ answer, denials } = await turn(cx, name, prompt, {
+        timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal, ...callbacks, onDenial, beforeSend: record,
+      }));
+    }
     let json = answer ? extractJson(answer) : null;
     if (!json || json[s.outcome] === undefined) {
       this.log(t, "no JSON block in the reply; asking for it", s.id);
       const again = await turn(cx, name, `[clamux pipeline] Your reply did not end with the \`\`\`json block. Reply with only that block now, with the key "${s.outcome}" and a "summary".`, {
-        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal,
+        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal, beforeSend: record,
         onBackground: (what) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
       });
       answer = again.answer;
@@ -336,7 +395,11 @@ export class Runner {
     if (!json || outcome === undefined) throw new StageError("reply", `the agent's reply had no JSON block with "${s.outcome}"`);
     const summary = typeof json.summary === "string" ? json.summary : undefined;
     this.log(t, `→ ${outcome}${summary ? `: ${summary.split("\n")[0]!.slice(0, 100)}` : ""}`, s.id);
-    return { outcome, at: Date.now(), ms: Date.now() - start, round, summary, json, session: name };
+    const result: StageResult = { outcome, at: Date.now(), ms: Date.now() - start, round, summary, json, session: name };
+    // Kept until the whole stage is done, so a restart in the middle of a parallel stage does not run this agent again.
+    (t.turns ??= {})[s.id] = { session: name, round, sentAt: t.turns?.[s.id]?.sentAt ?? 0, result };
+    writeTask(t);
+    return result;
   }
 
   /** After a stage: the next stage on success, a goto on a matching outcome, or stop and wait for you. */
@@ -512,6 +575,7 @@ export function retryTask(id: string): ActionResult {
   t.status = "queued";
   t.message = undefined;
   t.denials = {};
+  delete t.turns; // a retry runs the stage again from a new prompt
   logEvent(t, "retry");
   writeTask(t);
   return ok(`↻ ${id} queued again`);

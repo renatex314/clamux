@@ -39,6 +39,19 @@ export interface StageResult {
 
 export interface TaskEvent { t: number; stage?: string; text: string }
 
+/**
+ * An agent turn the runner sent and has not finished reading: a runner that stopped meanwhile leaves the session
+ * working, and the next one resumes the turn instead of starting the stage over.
+ */
+export interface PendingTurn {
+  session: string;
+  round: number;
+  /** When the prompt was sent, in seconds (like a session's `since`). */
+  sentAt: number;
+  /** Set once this agent is done, while the other agents of a parallel stage still work. */
+  result?: StageResult;
+}
+
 export interface Task {
   id: string;
   /** The project folder (a git repository for worktree pipelines). */
@@ -79,6 +92,8 @@ export interface Task {
   message?: string;
   /** Permission prompts denied so far, per stage. */
   denials: Record<string, number>;
+  /** Agent turns in progress, by agent stage id (see PendingTurn). */
+  turns?: Record<string, PendingTurn>;
   createdAt: number;
   updatedAt: number;
 }

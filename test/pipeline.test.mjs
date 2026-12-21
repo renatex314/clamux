@@ -557,4 +557,66 @@ stages:
     await until("every task to finish", () => ids.every((id) => task(id).status === "done"));
     assert.match(fs.readFileSync(path.join(tmp, ".clamux/pipeline/runner.log"), "utf8"), /parallel: 1 -> 2/);
   });
+
+  test("a restarted runner resumes a stage whose session still works, or reads its unread reply, without a new round", async (t) => {
+    const dir = path.join(tmp, "resume");
+    fs.mkdirSync(path.join(dir, ".clamux/pipelines"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".clamux/pipelines/hold.yaml"), `name: hold
+workspace: dir
+inputs:
+  goal: { type: text }
+stages:
+  - id: work
+    type: agent
+    prompt: "Work on {{task}}"
+`);
+    const ids = ["rs1", "rs2"];
+    // The fake agent stays busy while fake-pipeline/<session>.hold exists.
+    setFake({ "rs1-work.hold": "", "rs2-work.hold": "" });
+    const release = (id) => fs.rmSync(path.join(fakeDir, `${id}-work.hold`), { force: true });
+    t.after(async () => {
+      ids.forEach(release);
+      await clamux("pipeline", "stop").catch(() => {});
+      for (const id of ids) await clamux("pipeline", "rm", id).catch(() => {});
+    });
+    const until = async (what, ok, ms = 60_000) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 250))) if (await ok()) return;
+      assert.fail(`timed out waiting for ${what}`);
+    };
+    const state = async (name) => new RegExp(`^${name}\\s.*?\\s(\\w+)\\s+\\d`, "m").exec(await clamux("ls"))?.[1];
+    // An earlier test that failed can leave a task running; it would take a slot.
+    const taskDir = path.join(tmp, ".clamux/pipeline/tasks");
+    for (const f of fs.existsSync(taskDir) ? fs.readdirSync(taskDir).filter((f) => f.endsWith(".json")) : []) {
+      const left = JSON.parse(fs.readFileSync(path.join(tmp, ".clamux/pipeline/tasks", f), "utf8"));
+      if (left.status === "queued" || left.status === "running") await clamux("pipeline", "rm", left.id);
+    }
+    for (const id of ids) await clamux("pipeline", "new", id, "-p", "hold", "--dir", dir);
+    await clamux("pipeline", "start", "--parallel", "2");
+    for (const id of ids) await until(`${id} to send its prompt`, async () => (await state(`${id}-work`)) === "working");
+
+    await clamux("pipeline", "stop");
+    await until("the runner to stop", async () => /runner: off/.test(await clamux("pipeline", "status")));
+    // stop leaves the sessions working. rs2 finishes while no runner is on: its reply waits, unread.
+    assert.equal(await state("rs1-work"), "working");
+    release("rs2");
+    await until("rs2's session to finish", async () => (await state("rs2-work")) === "idle");
+
+    await clamux("pipeline", "start", "--parallel", "2");
+    await until("rs2 to be read", () => task("rs2").status === "done");
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(task("rs1").status, "running", task("rs1").message);
+    assert.equal(await state("rs1-work"), "working", "rs1's session is not replaced");
+    release("rs1");
+    await until("rs1 to finish", () => task("rs1").status === "done");
+
+    for (const id of ids) {
+      const done = task(id);
+      assert.equal(done.visits.work, 1, `${id}: no new round`);
+      assert.equal(done.results.work.round, 1);
+      assert.equal(done.results.work.outcome, "done");
+      assert.equal(done.turns, undefined);
+      assert.ok(done.history.some((e) => /resumed \(round 1\)/.test(e.text)), `${id} says it resumed`);
+      assert.equal((prompts().match(new RegExp(`Work on ${id}\\b`, "g")) ?? []).length, 1, `${id}: the prompt went out once`);
+    }
+  });
 });

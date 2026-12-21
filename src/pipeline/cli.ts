@@ -43,7 +43,8 @@ export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of a
   clamux pipeline run [--parallel N] [--until-idle]
                                              run the queue in this terminal, printing what happens
   clamux pipeline start [--parallel N] | stop | status
-                                             the same runner in the background
+                                             the same runner in the background; stop leaves the stage sessions
+                                             working, and the next start resumes them (no new round)
   clamux pipeline parallel [<N>]             show or change how many tasks the runner runs at once, while it
                                              runs: more starts queued tasks now, fewer stops none
   clamux pipeline kick <id>                  start a queued task now, even with every slot taken

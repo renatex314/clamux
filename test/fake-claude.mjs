@@ -149,6 +149,9 @@ for await (const raw of prompts) {
   log("assistant", [{ type: "text", text: "thinking out loud" }, { type: "tool_use", name: "Bash" }]);
   log("user", [{ type: "tool_result", content: "ok" }]);
   await sleep(Number(process.env.FAKE_WORK_MS ?? 1000));
+  // A pipeline test holds a session busy while $HOME/fake-pipeline/<session>.hold exists.
+  const hold = path.join(process.env.HOME ?? ".", "fake-pipeline", `${process.env.CLAMUX_NAME ?? "x"}.hold`);
+  while (fs.existsSync(hold)) await sleep(100);
   // FAKE_WIN32_INPUT=1: like ConPTY when the app reconfigures input, ask the terminal for win32-input-mode
   // (split in two writes, as can happen).
   if (process.env.FAKE_WIN32_INPUT === "1") { process.stdout.write("\x1b[?90"); await sleep(20); process.stdout.write("01h"); }

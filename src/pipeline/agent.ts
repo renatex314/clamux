@@ -108,6 +108,8 @@ export interface TurnOptions {
   onQuestionMenu?: (screen: string) => void;
   /** Called once each time the turn ends with background work still running (the runner keeps waiting). */
   onBackground?: (what: string) => void;
+  /** Called just before the prompt goes out, with the time it is sent (seconds). */
+  beforeSend?: (sentAt: number) => void;
   signal?: AbortSignal;
 }
 
@@ -158,12 +160,28 @@ const MAX_MENUS = 3;
  * agent is told why, up to `maxDenials` times; then the stage stops and the task waits for you.
  */
 export async function turn(cx: Clamux, name: string, prompt: string, opts: TurnOptions): Promise<{ answer: string | null; denials: number }> {
+  cx.markRead(name);
+  const sentAt = Date.now() / 1000;
+  opts.beforeSend?.(sentAt);
+  await cx.send(name, prompt, { force: true });
+  return awaitTurn(cx, name, sentAt, opts);
+}
+
+/**
+ * Whether a turn sent at `sentAt` can still be waited for: the session lives, and it is busy or went idle after the
+ * prompt (its reply not read yet). Idle since before the prompt means the prompt never arrived.
+ */
+export function turnPending(cx: Clamux, name: string, sentAt: number): boolean {
+  const s = cx.get(name);
+  if (!s || !s.live || s.state === "dead" || s.state === "ended" || s.state === "starting") return false;
+  return s.state !== "idle" || (readStatus(name)?.since ?? 0) >= sentAt;
+}
+
+/** Waits for the turn sent at `sentAt` to end, denying permission prompts as `turn` does, and reads the reply. */
+export async function awaitTurn(cx: Clamux, name: string, sentAt: number, opts: TurnOptions): Promise<{ answer: string | null; denials: number }> {
   const deadline = Date.now() + opts.timeoutMs;
   let denials = 0;
   let menus = 0;
-  cx.markRead(name);
-  let sentAt = Date.now() / 1000;
-  await cx.send(name, prompt, { force: true });
   let started = false;
   // Background work the agent left running when its turn ended: what it was, and when it left the screen.
   let background: string | null = null;
