@@ -124,3 +124,39 @@ export function lastAnswer(file: string, sinceMs = 0): string | null {
   }
   return parts.length ? parts.join("\n\n") : null;
 }
+
+/**
+ * Whether the transcript's last turn (entries at or after `sinceMs`) has ended: Claude's last message has no tool call
+ * pending, or Codex recorded `task_complete`. For a session whose idle report never came; false when unsure.
+ */
+export function turnLooksOver(file: string, sinceMs = 0): boolean {
+  let lines: string[];
+  try {
+    lines = readTail(file);
+  } catch {
+    return false;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let e: Entry;
+    try {
+      e = JSON.parse(lines[i] as string) as Entry;
+    } catch {
+      continue;
+    }
+    if (e.type === "event_msg" || e.type === "response_item") {
+      if (e.timestamp && Date.parse(e.timestamp) < sinceMs) return false;
+      return e.type === "event_msg" && e.payload?.type === "task_complete";
+    }
+    if (e.type !== "assistant" && e.type !== "user") continue;
+    if (e.isSidechain) continue;
+    if (e.timestamp && Date.parse(e.timestamp) < sinceMs) return false;
+    if (e.type === "user") return false; // a prompt or a tool result: the agent still owes a reply
+    const content = e.message?.content;
+    if (!Array.isArray(content)) return typeof content === "string";
+    const blocks = content as Array<{ type?: string }>;
+    if (blocks.some((b) => b.type === "tool_use")) return false;
+    // Thinking alone comes before the text: the reply is still on its way.
+    return blocks.some((b) => b.type === "text");
+  }
+  return false;
+}

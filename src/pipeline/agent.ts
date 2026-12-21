@@ -4,6 +4,7 @@ import type { Clamux, Session } from "../client.js";
 import { readAccounts, stateFile } from "../accounts.js";
 import { writeAtomic } from "../atomic.js";
 import { readStatus } from "../status.js";
+import { lastAnswer, turnLooksOver } from "../transcript.js";
 import type { AgentStage, Permissions, Pipeline } from "./defs.js";
 
 export class StageError extends Error {
@@ -112,6 +113,29 @@ export interface TurnOptions {
   /** Called with a problem that does not stop the turn (it goes to the task's log). */
   onWarn?: (text: string) => void;
   signal?: AbortSignal;
+  /** The key the final JSON must have (the stage's outcome): lets a turn end whose session never reported idle. */
+  outcome?: string;
+  /** Called with what the runner should log about the turn (it is never left waiting in silence). */
+  onLog?: (text: string) => void;
+}
+
+/**
+ * How long a session must stay silent (no status event, transcript unchanged) before its reply is taken without an
+ * idle report. CLAMUX_TEST_PIPELINE_QUIET_MS (tests) can only shorten it.
+ */
+function quietMs(): number {
+  const t = Number(process.env.CLAMUX_TEST_PIPELINE_QUIET_MS);
+  return Number.isFinite(t) && t > 0 ? Math.min(t, 60_000) : 60_000;
+}
+const SILENT_NOTE_MS = 10 * 60_000;
+
+/** What changes while a session works: its status file's last event and its transcript's size and time. */
+function activity(cx: Clamux, name: string): string {
+  const path = cx.get(name)?.transcriptPath;
+  let t = "";
+  try { if (path) { const st = fs.statSync(path); t = `${st.size}:${st.mtimeMs}`; } } catch { /* not there yet */ }
+  const st = readStatus(name);
+  return `${st?.state ?? ""}:${st?.updated ?? ""}:${t}`;
 }
 
 /**
@@ -199,6 +223,7 @@ export async function awaitTurn(cx: Clamux, name: string, sentAt: number, opts: 
   // Background work the agent left running when its turn ended: what it was, and when it left the screen.
   let background: string | null = null;
   let backgroundGoneAt = 0;
+  let seen = activity(cx, name), quietSince = Date.now(), noted = false;
   for (;;) {
     if (opts.signal?.aborted) throw new StageError("aborted", "stopped");
     if (Date.now() > deadline) {
@@ -208,6 +233,23 @@ export async function awaitTurn(cx: Clamux, name: string, sentAt: number, opts: 
     await sleep(700);
     const s = cx.get(name);
     if (!s || !s.live || s.state === "dead" || s.state === "ended") throw new StageError("died", `session ${name} stopped (${s?.state ?? "gone"})`);
+    const now = activity(cx, name);
+    if (now !== seen) { seen = now; quietSince = Date.now(); noted = false; }
+    // The turn is over in the transcript (a final reply with the JSON, no tool call pending) but the session never
+    // reported idle (a lost Stop event, a background task left over): after a quiet minute, take the reply.
+    if ((s.state === "working" || s.state === "stale?") && Date.now() - quietSince >= quietMs() && s.transcriptPath &&
+        opts.outcome && turnLooksOver(s.transcriptPath, sentAt * 1000 - 1000)) {
+      const a = lastAnswer(s.transcriptPath, sentAt * 1000 - 1000);
+      if (a && extractJson(a, opts.outcome)) {
+        opts.onLog?.(`the session still says ${s.state}, but its reply is complete; taking it`);
+        markReadQuietly(cx, name, opts.onWarn);
+        return { answer: a, denials };
+      }
+    }
+    if (!noted && Date.now() - quietSince >= SILENT_NOTE_MS) {
+      noted = true;
+      opts.onLog?.(`no activity from the session for ${Math.round((Date.now() - quietSince) / 60000)} min (state ${s.state}); still waiting`);
+    }
     if (s.state === "working") {
       started = true;
       // The agent took up its work again (Claude Code starts a turn when background work reports back).
@@ -233,14 +275,11 @@ export async function awaitTurn(cx: Clamux, name: string, sentAt: number, opts: 
         if (Date.now() - backgroundGoneAt < BG_RESUME_GRACE_MS && (readStatus(name)?.since ?? 0) < sentAt) continue;
         background = null;
       }
-      cx.markRead(name);
-    if (s.state === "working") started = true;
-    if (s.state === "idle" && (started || (readStatus(name)?.since ?? 0) >= sentAt)) {
       markReadQuietly(cx, name, opts.onWarn);
       // The reply's last lines can land in the transcript a moment after the session reports idle.
       for (let i = 0; i < 20; i++) {
         const a = cx.lastAnswer(name);
-        if (a && extractJson(a)) return { answer: a, denials };
+        if (a && extractJson(a, opts.outcome)) return { answer: a, denials };
         await sleep(250);
       }
       return { answer: cx.lastAnswer(name), denials };
@@ -270,28 +309,61 @@ const fmtMin = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` 
 
 export const lastLines = (text: string, n: number) => text.trimEnd().split("\n").slice(-n).join("\n");
 
-/** The last JSON object in a reply: a ```json block, or else the last {...} that parses. */
-export function extractJson(text: string): Record<string, unknown> | null {
-  const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]!);
-  for (const b of blocks.reverse()) {
-    try {
-      const v = JSON.parse(b) as unknown;
-      if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, unknown>;
-    } catch { /* try the next */ }
+type Obj = Record<string, unknown>;
+const asObject = (s: string): Obj | null => {
+  try {
+    const v = JSON.parse(s) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null;
+  } catch {
+    return null;
   }
-  // No fenced block: scan back for a balanced object.
-  for (let end = text.lastIndexOf("}"); end > 0; end = text.lastIndexOf("}", end - 1)) {
-    let depth = 0;
-    for (let i = end; i >= 0; i--) {
-      if (text[i] === "}") depth++;
-      else if (text[i] === "{" && --depth === 0) {
-        try {
-          const v = JSON.parse(text.slice(i, end + 1)) as unknown;
-          if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, unknown>;
-        } catch { /* keep looking */ }
+};
+
+/** The `{...}` objects written in `text` outside any fence, with where each ends: braces inside strings don't count. */
+function bareObjects(text: string): Array<{ end: number; value: Obj }> {
+  const out: Array<{ end: number; value: Obj }> = [];
+  for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') inString = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) {
+        const value = asObject(text.slice(start, i + 1));
+        if (value) { out.push({ end: i + 1, value }); start = i; } // an object found: don't look inside it again
         break;
       }
     }
+  }
+  return out;
+}
+
+/**
+ * The reply's final JSON object: a ```json block or, for an agent that left the fence out, a bare {...}; the one
+ * that ends last wins. With `key`, only an object holding that key counts, so an example earlier in the reply (or
+ * an object quoted in a summary) is never taken for the result.
+ */
+export function extractJson(text: string, key?: string): Obj | null {
+  const found: Array<{ end: number; value: Obj }> = [];
+  const fence = /```[^\S\n]*(?:json)?[^\S\n]*\n?([\s\S]*?)```/g;
+  let outside = "", last = 0;
+  for (const m of text.matchAll(fence)) {
+    const value = asObject(m[1]!.trim());
+    if (value) found.push({ end: m.index! + m[0].length, value });
+    // Keep the positions: blank out the fenced text, so the bare scan sees neither it nor its braces.
+    outside += text.slice(last, m.index!) + " ".repeat(m[0].length);
+    last = m.index! + m[0].length;
+  }
+  outside += text.slice(last);
+  found.push(...bareObjects(outside));
+  found.sort((a, b) => a.end - b.end);
+  for (let i = found.length - 1; i >= 0; i--) {
+    const v = found[i]!.value;
+    if (key === undefined || v[key] !== undefined) return v;
   }
   return null;
 }

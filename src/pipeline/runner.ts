@@ -172,6 +172,10 @@ export class Runner {
         // The session the stage started (kept after a timeout, so you can look at it) must stay known to the task:
         // cancel, retry and rm stop sessions by that list.
         cur.sessions = { ...cur.sessions, ...t.sessions };
+        // The stage logged into our copy (a retry, a denial...): keep that, it says how it came to this.
+        const known = new Set(cur.history.map((e) => `${e.t}\0${e.text}`));
+        cur.history.push(...t.history.filter((e) => !known.has(`${e.t}\0${e.text}`)));
+        cur.history.sort((a, b) => a.t - b.t);
         needsYou(cur, `${stage.id}: ${msg}`, stage.id);
         return writeTask(cur);
       }
@@ -333,7 +337,9 @@ export class Runner {
       this.log(t, `denied ${what.slice(0, 80)} (${n}/${p.maxDenials}); the agent was told why`, s.id);
     };
     const question = stageQuestions(p, top)[0];
-    const callbacks = { onWarn: (text: string) => this.log(t, text, s.id),
+    const onLog = (text: string) => this.log(t, text, s.id);
+    const callbacks = {
+      outcome: s.outcome, onLog, onWarn: onLog,
       ...(question ? {
         question: { key: s.outcome, outcome: question },
         onQuestionMenu: () => this.log(t, `closed a question menu; asked the agent to put its questions in the reply ("${question}")`, s.id),
@@ -372,15 +378,15 @@ export class Runner {
         timeoutMs: s.timeout * 60_000, maxDenials: p.maxDenials, signal: this.opts.signal, ...callbacks, onDenial, beforeSend: record,
       }));
     }
-    let json = answer ? extractJson(answer) : null;
-    if (!json || json[s.outcome] === undefined) {
-      this.log(t, "no JSON block in the reply; asking for it", s.id);
+    let json = answer ? extractJson(answer, s.outcome) : null;
+    if (!json) {
+      // Once: the agent may only have forgotten the format. A second miss stops the task for you.
+      this.log(t, answer ? `the reply has no JSON with "${s.outcome}"; asking the session for it again` : "the session ended its turn without a reply; asking it for the JSON", s.id);
       const again = await turn(cx, name, `[clamux pipeline] Your reply did not end with the \`\`\`json block. Reply with only that block now, with the key "${s.outcome}" and a "summary".`, {
-        timeoutMs: 5 * 60_000, maxDenials: 0, onWarn: callbacks.onWarn, signal: this.opts.signal, beforeSend: record,
-        onBackground: (what) => this.log(t, `the turn ended with ${what} still running; waiting for the agent to pick up again`, s.id),
+        timeoutMs: 5 * 60_000, maxDenials: 0, signal: this.opts.signal, beforeSend: record, ...callbacks,
       });
       answer = again.answer;
-      json = answer ? extractJson(answer) : null;
+      json = answer ? extractJson(answer, s.outcome) : null;
       denials += again.denials;
     }
     t.denials[s.id] = (t.denials[s.id] ?? 0) + denials;
@@ -392,7 +398,10 @@ export class Runner {
     const outcome = json && json[s.outcome] !== undefined ? String(json[s.outcome]) : undefined;
     // A session that asked stays for the answer.
     if (!s.keepSession && !isQuestion(p, top, outcome)) { await cx.kill(name).catch(() => {}); try { cx.forget(name); } catch { /* gone */ } }
-    if (!json || outcome === undefined) throw new StageError("reply", `the agent's reply had no JSON block with "${s.outcome}"`);
+    if (!json || outcome === undefined) {
+      throw new StageError("reply", `the agent's reply had no JSON with "${s.outcome}", also after being asked again` +
+        (answer ? `; it ended with:\n${lastLines(answer, 6)}` : " (no reply)"));
+    }
     const summary = typeof json.summary === "string" ? json.summary : undefined;
     this.log(t, `→ ${outcome}${summary ? `: ${summary.split("\n")[0]!.slice(0, 100)}` : ""}`, s.id);
     const result: StageResult = { outcome, at: Date.now(), ms: Date.now() - start, round, summary, json, session: name };

@@ -21,6 +21,7 @@ process.env.CLAMUX_CLI = path.join(root, "dist/cli.js");
 process.env.FAKE_WORK_MS = "200";
 process.env.FAKE_BRACKETED = "1";
 process.env.FAKE_OWN_TRANSCRIPT = "1";
+process.env.CLAMUX_TEST_PIPELINE_QUIET_MS = "1500";
 delete process.env.CLAMUX_HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
 
@@ -89,7 +90,7 @@ describe("clamux pipeline", () => {
 
   after(async () => {
     await clamux("pipeline", "stop").catch(() => {});
-    for (const id of ["t1", "t2", "t3", "t4", "t5", "t6", "t7"]) await clamux("pipeline", "rm", id).catch(() => {});
+    for (const id of ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]) await clamux("pipeline", "rm", id).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -206,30 +207,66 @@ describe("clamux pipeline", () => {
     one("bg");
     one("bgslow", "    timeout: 5s\n");
     setFake({ "audit.background": "8000", "audit.jsonl": '{"status":"done","summary":"audit written"}\n' });
-    await clamux("pipeline", "new", "t6", "-p", "bg", "--dir", proj, "--goal", "the code");
+    await clamux("pipeline", "new", "bg6", "-p", "bg", "--dir", proj, "--goal", "the code");
     await clamux("pipeline", "run", "--until-idle");
-    let t = task("t6");
+    let t = task("bg6");
     assert.equal(t.status, "awaiting", t.message);
     assert.equal(t.results.audit.summary, "audit written");
     const history = t.history.map((e) => e.text).join("\n");
     assert.match(history, /the turn ended with 1 background agent still running; waiting/);
     assert.doesNotMatch(history, /no JSON block/);
-    assert.doesNotMatch(prompts().slice(prompts().indexOf("task=t6")), /did not end with/);
-    await clamux("pipeline", "rm", "t6");
+    assert.doesNotMatch(prompts().slice(prompts().indexOf("task=bg6")), /did not end with/);
+    await clamux("pipeline", "rm", "bg6");
 
     // The stage's timeout still holds, and says what it was waiting for.
     setFake({ "audit.background": "12000" });
-    await clamux("pipeline", "new", "t7", "-p", "bgslow", "--dir", proj, "--goal", "the code");
+    await clamux("pipeline", "new", "bg7", "-p", "bgslow", "--dir", proj, "--goal", "the code");
     await clamux("pipeline", "run", "--until-idle");
-    t = task("t7");
+    t = task("bg7");
     assert.equal(t.status, "needs-you");
     assert.match(t.message, /still waiting for 1 background agent/);
-    assert.doesNotMatch(prompts().slice(prompts().indexOf("task=t7")), /did not end with/);
+    assert.doesNotMatch(prompts().slice(prompts().indexOf("task=bg7")), /did not end with/);
     // The session is kept for you to look at, and known to the task, so rm stops it.
-    assert.equal(t.sessions.audit, "t7-audit");
-    assert.match(await clamux("ls"), /t7-audit/);
-    await clamux("pipeline", "rm", "t7");
-    assert.doesNotMatch(await clamux("ls"), /t7-audit/);
+    assert.equal(t.sessions.audit, "bg7-audit");
+    assert.match(await clamux("ls"), /bg7-audit/);
+    await clamux("pipeline", "rm", "bg7");
+    assert.doesNotMatch(await clamux("ls"), /bg7-audit/);
+  });
+
+  test("a final JSON without the fence is the result, braces inside its strings included", async () => {
+    const reply = 'Done. An example first: {"status":"blocked"} was not it.\n' +
+      JSON.stringify({ status: "done", summary: 'handled {x} and "}" in text' });
+    setFake({ "implement.write": "z", "implement.jsonl": JSON.stringify(`raw:${reply}`) + "\n" });
+    await clamux("pipeline", "new", "t6", "-p", "t", "--dir", proj, "--goal", "g");
+    await clamux("pipeline", "run", "--until-idle");
+    const t = task("t6");
+    assert.equal(t.status, "awaiting", t.message);
+    assert.equal(t.results.implement.summary, 'handled {x} and "}" in text');
+    assert.doesNotMatch(prompts().split("task=t6 ")[1], /Your reply did not end/);
+  });
+
+  test("a session that never reports idle after its final reply is not waited on forever", async () => {
+    setFake({ "implement.write": "w", "implement.jsonl": '{"status":"done","summary":"no stop event","_nostop":true}\n' });
+    await clamux("pipeline", "new", "t7", "-p", "t", "--dir", proj, "--goal", "g");
+    await clamux("pipeline", "run", "--until-idle");
+    const t = task("t7");
+    assert.equal(t.status, "awaiting", t.message);
+    assert.equal(t.results.implement.summary, "no stop event");
+    assert.ok(t.history.some((e) => /still says (working|stale\?), but its reply is complete/.test(e.text)), JSON.stringify(t.history));
+  });
+
+  test("no JSON even after asking again stops the task for you, with the reason in the log", async () => {
+    setFake({ "implement.jsonl": '"none"\n' });
+    await clamux("pipeline", "new", "t8", "-p", "t", "--dir", proj, "--goal", "g");
+    await clamux("pipeline", "run", "--until-idle");
+    const t = task("t8");
+    assert.equal(t.status, "needs-you");
+    assert.match(t.message, /^implement: the agent's reply had no JSON with "status", also after being asked again/);
+    assert.match(t.message, /I forgot the block/);
+    const log = t.history.map((e) => e.text).join("\n");
+    assert.match(log, /no JSON with "status"; asking the session for it again/);
+    assert.match(log, /needs you: implement: the agent's reply had no JSON/);
+    assert.equal(prompts().split("task=t8 ")[1].match(/Your reply did not end/g)?.length, 1);
   });
 
   test("a parallel stage runs its agents at the same time and commits both", async () => {

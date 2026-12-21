@@ -69,6 +69,7 @@ async function* bracketedPrompts() {
 
 // A clamux pipeline stage: reply with the JSON block the runner asks for. $HOME/fake-pipeline/<stage>.jsonl holds
 // the replies in order (the last one repeats); <stage>.write, if there, is written to fake-<stage>.txt in the folder.
+// A reply "raw:<text>" is sent as <text>, as is; one with "_nostop": true never reports Stop (the session stays working).
 function pipelineReply(prompt) {
   const m = /\[clamux pipeline task=\S+ stage=([\w-]+)\]/.exec(prompt);
   const retry = prompt.startsWith("[clamux pipeline] Your reply did not end") || prompt.startsWith("[clamux pipeline] Nobody can answer menus");
@@ -87,10 +88,13 @@ function pipelineReply(prompt) {
   } catch { /* nothing to write */ }
   fs.appendFileSync(path.join(process.env.HOME ?? ".", "fake-pipeline-prompts.txt"), `--- ${stage} ${n}\n${prompt}\n`);
   if (json === "none") return "I forgot the block";
+  if (typeof json === "string" && json.startsWith("raw:")) return json.slice(4);
+  if (json && json._nostop) { noStop = true; delete json._nostop; }
   return "Here is my result.\n```json\n" + JSON.stringify(json) + "\n```";
 }
 let lastStage = "";
 const backgroundDone = new Set();
+let noStop = false;
 const counts = {};
 
 // $HOME/fake-pipeline/<stage>.menu: the first prompt of that stage opens a question menu (AskUserQuestion) and
@@ -167,6 +171,7 @@ for await (const raw of prompts) {
   log("assistant", [{ type: "thinking", thinking: "" }]);
   log("assistant", [{ type: "text", text: reply }]);
   hook("PostToolUse");
+  if (noStop) { noStop = false; continue; }
   hook("Stop");
 }
 hook("SessionEnd");
