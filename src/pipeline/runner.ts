@@ -9,7 +9,10 @@ import {
 import {
   changes, commitAll, currentBranch, ensureWorktree, git, isRepo, mergeInto, removeWorktree, run, scopeFlags,
 } from "./git.js";
-import { FINISHED, listTasks, logEvent, readTask, removeTask, taskAccount, worktreeDir, writeRunner, writeTask, type Check, type StageResult, type Task } from "./tasks.js";
+import {
+  FINISHED, clearKick, listKicks, listTasks, logEvent, readControl, readTask, removeTask, taskAccount, worktreeDir, writeControl, writeRunner, writeTask,
+  type Check, type StageResult, type Task,
+} from "./tasks.js";
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((r) => {
   const t = setTimeout(r, ms);
@@ -62,27 +65,42 @@ function feedbackFrom(stage: Stage, r: StageResult): string {
 /**
  * Runs queued tasks through their pipelines, `parallel` at a time. Stopping the runner (its signal) leaves running
  * tasks as they are; their sessions keep going, and the next runner picks them up where they were.
+ *
+ * The limit can change while it runs (`clamux pipeline parallel N` writes the control file, read every cycle): a
+ * higher one takes from the queue at once, a lower one stops nothing and only takes again once below it.
+ * `clamux pipeline kick <id>` starts a queued task outside the limit (it still counts while it runs).
  */
 export class Runner {
   private cx = new Clamux();
   private active = new Map<string, Promise<void>>();
+  private parallel: number;
+  private startedAt = Date.now();
   constructor(
     private opts: { parallel: number; signal: AbortSignal; log: (task: string, stage: string, text: string) => void },
-  ) {}
+  ) {
+    this.parallel = opts.parallel;
+  }
 
   async loop(untilIdle = false): Promise<void> {
-    writeRunner({ pid: process.pid, startedAt: Date.now(), parallel: this.opts.parallel });
+    // The limit given to this runner wins over one left by an earlier runner.
+    writeControl({ parallel: this.parallel });
+    writeRunner({ pid: process.pid, startedAt: this.startedAt, parallel: this.parallel });
     try {
       while (!this.opts.signal.aborted) {
+        this.readLimit();
         const tasks = listTasks();
+        for (const id of listKicks()) {
+          clearKick(id);
+          const t = tasks.find((x) => x.id === id);
+          if (!t || t.status !== "queued" || this.active.has(id)) continue;
+          this.opts.log(id, "-", `started now, outside the ${this.parallel} parallel`);
+          this.start(id);
+        }
         // Tasks left running by a runner that stopped come first, then the queue in order.
         const next = [...tasks.filter((t) => t.status === "running"), ...tasks.filter((t) => t.status === "queued")];
         for (const t of next) {
-          if (this.active.size >= this.opts.parallel) break;
-          if (this.active.has(t.id)) continue;
-          const p = this.work(t.id).catch((e) => this.opts.log(t.id, "-", `runner error: ${e instanceof Error ? e.message : String(e)}`))
-            .finally(() => this.active.delete(t.id));
-          this.active.set(t.id, p);
+          if (this.active.size >= this.parallel) break;
+          if (!this.active.has(t.id)) this.start(t.id);
         }
         if (untilIdle && !this.active.size && !listTasks().some((t) => t.status === "queued" || t.status === "running")) break;
         await sleep(1000, this.opts.signal);
@@ -90,7 +108,24 @@ export class Runner {
       await Promise.allSettled([...this.active.values()]);
     } finally {
       writeRunner(null);
+      writeControl(null);
+      for (const id of listKicks()) clearKick(id);
     }
+  }
+
+  /** Takes a new limit from the control file, if you set one. */
+  private readLimit(): void {
+    const c = readControl();
+    if (!c || c.parallel === this.parallel) return;
+    this.opts.log("-", "-", `parallel: ${this.parallel} -> ${c.parallel}${c.parallel < this.active.size ? ` (${this.active.size} running keep going)` : ""}`);
+    this.parallel = c.parallel;
+    writeRunner({ pid: process.pid, startedAt: this.startedAt, parallel: this.parallel });
+  }
+
+  private start(id: string): void {
+    const p = this.work(id).catch((e) => this.opts.log(id, "-", `runner error: ${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => this.active.delete(id));
+    this.active.set(id, p);
   }
 
   private log(t: Task, text: string, stage?: string): void {

@@ -13,7 +13,8 @@ import {
 import { diffText } from "./git.js";
 import { Runner, answerTask, approveTask, rejectTask, removeTaskAll, retryTask } from "./runner.js";
 import {
-  EVENTS_FILE, PIPE_DIR, RUNNER_LOG, listTasks, newTask, readRunner, readTask, validTaskId, writeRunner, writeTask, type Task,
+  EVENTS_FILE, PIPE_DIR, RUNNER_LOG, kickTask, listTasks, newTask, readRunner, readTask, validTaskId, writeControl, writeRunner, writeTask,
+  type Task,
 } from "./tasks.js";
 import { TEMPLATES } from "./templates.js";
 import { markdownRows, wantsMarkdown } from "./markdown.js";
@@ -43,6 +44,9 @@ export const PIPELINE_HELP = `clamux pipeline - run tasks through pipelines of a
                                              run the queue in this terminal, printing what happens
   clamux pipeline start [--parallel N] | stop | status
                                              the same runner in the background
+  clamux pipeline parallel [<N>]             show or change how many tasks the runner runs at once, while it
+                                             runs: more starts queued tasks now, fewer stops none
+  clamux pipeline kick <id>                  start a queued task now, even with every slot taken
   clamux pipeline log [-f]                   what the runner did (-f: keep following)
   clamux pipeline pipelines [--dir <project>]
                                              pipelines this project can use, and whether they are valid
@@ -257,11 +261,44 @@ function printPipelines(project: string): void {
   }
 }
 
-function startBackground(parallel: number): void {
+function startBackground(parallel: number | undefined): Promise<void> | void {
   const r = readRunner();
-  if (r) return void console.log(`the runner is already on (pid ${r.pid})`);
-  const pid = startRunner(parallel);
-  console.log(`runner started (pid ${pid}, ${parallel} parallel) · clamux pipeline log -f to follow it`);
+  if (r) return parallel === undefined || parallel === r.parallel
+    ? void console.log(`the runner is already on (pid ${r.pid}, ${r.parallel} parallel)`)
+    : setParallel(parallel);
+  const n = parallel ?? 2;
+  const pid = startRunner(n);
+  console.log(`runner started (pid ${pid}, ${n} parallel) · clamux pipeline log -f to follow it`);
+}
+
+/** A --parallel value: a whole number from 1. */
+function parallelArg(v: string | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1) die(`--parallel takes a whole number from 1, not "${v}"`);
+  return n;
+}
+
+/** Changes the running runner's limit; it reads it within a second, without stopping any task. */
+async function setParallel(n: number): Promise<void> {
+  const r = readRunner();
+  if (!r) die(`the runner is off; start it with: clamux pipeline start --parallel ${n}`);
+  if (r.parallel === n) return void console.log(`the runner already runs ${n} parallel`);
+  writeControl({ parallel: n });
+  let taken = false;
+  for (let i = 0; i < 50 && !taken; i++) {
+    await new Promise((res) => setTimeout(res, 100));
+    const now = readRunner();
+    if (!now) die("the runner stopped before it took the new limit");
+    taken = now.parallel === n;
+  }
+  // A runner from before this command never reads the control file.
+  if (!taken) die(`the runner (pid ${r.pid}) has not taken the new limit; if it is from an older clamux, stop and start it`);
+  const running = listTasks().filter((t) => t.status === "running").length;
+  const queued = listTasks().filter((t) => t.status === "queued").length;
+  const note = n < running ? ` · the ${running} running keep going; no new task starts until fewer than ${n} run`
+    : queued ? " · queued tasks start in the free slots" : "";
+  console.log(`parallel: ${r.parallel} -> ${n}${note}`);
 }
 
 export function stopRunner(): boolean {
@@ -426,7 +463,7 @@ export async function runPipeline(argv: string[]): Promise<void> {
       const { values } = parseArgs({ args: rest, options: { parallel: { type: "string", short: "n" }, "until-idle": { type: "boolean" }, quiet: { type: "boolean" } } });
       const other = readRunner();
       if (other && other.pid !== process.pid) die(`a runner is already on (pid ${other.pid}); clamux pipeline stop first`);
-      const parallel = Math.max(1, Number(values.parallel ?? 2) || 2);
+      const parallel = parallelArg(values.parallel) ?? 2;
       const ac = new AbortController();
       const stop = () => { if (!ac.signal.aborted) { ac.abort(); if (!values.quiet) console.log("\nrunner stopping · tasks in progress keep their sessions; the next run picks them up"); } };
       process.on("SIGINT", stop);
@@ -441,7 +478,23 @@ export async function runPipeline(argv: string[]): Promise<void> {
     }
     case "start": {
       const { values } = parseArgs({ args: rest, options: { parallel: { type: "string", short: "n" } } });
-      return startBackground(Math.max(1, Number(values.parallel ?? 2) || 2));
+      return startBackground(parallelArg(values.parallel));
+    }
+    case "parallel": {
+      if (rest.length > 1) die("usage: clamux pipeline parallel [<N>]");
+      if (rest[0] === undefined) {
+        const r = readRunner();
+        return void console.log(r ? `${r.parallel} parallel` : "the runner is off (clamux pipeline start --parallel N)");
+      }
+      return setParallel(parallelArg(rest[0])!);
+    }
+    case "kick": {
+      const id = rest[0] ?? die("usage: clamux pipeline kick <id>");
+      const t = readTask(id) ?? die(`no task '${id}'`);
+      if (t.status !== "queued") die(`'${id}' is ${taskState(t)}, not queued; kick starts a queued task`);
+      kickTask(id);
+      const r = readRunner();
+      return void console.log(r ? `${id} starts now (outside the ${r.parallel} parallel)` : `${id} starts as soon as the runner is on: clamux pipeline start`);
     }
     case "stop":
       return void console.log(stopRunner() ? "runner stopping (tasks keep their sessions; start picks them up)" : "the runner is not on");

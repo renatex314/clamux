@@ -293,6 +293,7 @@ How a task moves:
 - Prompts can use the task's inputs and `{{task}}`, `{{branch}}`, `{{base}}`, `{{round}}`, `{{feedback}}`, `{{changes}}` (files changed so far) and `{{previous.<stage>}}` (that stage's summary). `{{#x}}...{{/x}}` is kept only when `x` is set.
 - Permission prompts are denied and the agent is told why, up to `maxDenials` (default 3) per stage; then the task stops for you. Folders the pipeline works in are marked as trusted in Claude Code's config, so sessions don't stop on the trust prompt.
 - The runner runs two tasks at a time (`--parallel N`), and holds new agent stages while the 5-hour limit is projected over `pauseAt` (default 90%). Stopping it leaves running tasks as they are; the next runner picks them up.
+- `clamux pipeline parallel N` (or `start --parallel N` with the runner on) changes that limit without stopping anything: a higher one starts queued tasks at once, a lower one stops no task and only starts new ones once fewer run. `clamux pipeline kick <id>` starts a queued task now, even with every slot taken. `pipeline status` shows the limit in use.
 - Each stage's session is named `<task>-<stage>` and sits in the `pipeline` group, so you can attach to it like any other. Approving or rejecting with `--discard` removes the sessions and the worktree.
 
 Tasks live in `~/.clamux/pipeline/tasks/`, and the runner's log in `~/.clamux/pipeline/events.jsonl` (`clamux pipeline log -f`).
