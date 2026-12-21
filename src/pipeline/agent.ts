@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Clamux, Session } from "../client.js";
 import { readAccounts, stateFile } from "../accounts.js";
+import { writeAtomic } from "../atomic.js";
 import { readStatus } from "../status.js";
 import type { AgentStage, Permissions, Pipeline } from "./defs.js";
 
@@ -44,9 +45,7 @@ export function ensureTrusted(dir: string, account: string | undefined): void {
   if (!changed) return;
   data.projects = projects;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.clamux-${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-  fs.renameSync(tmp, file);
+  writeAtomic(file, JSON.stringify(data, null, 2), { tmp: `${file}.clamux-${process.pid}.tmp` });
 }
 
 const TRUST_RE = /Is this a project you created or one you trust|Do you trust the files in this folder|trust this folder/i;
@@ -110,6 +109,8 @@ export interface TurnOptions {
   onBackground?: (what: string) => void;
   /** Called just before the prompt goes out, with the time it is sent (seconds). */
   beforeSend?: (sentAt: number) => void;
+  /** Called with a problem that does not stop the turn (it goes to the task's log). */
+  onWarn?: (text: string) => void;
   signal?: AbortSignal;
 }
 
@@ -156,11 +157,23 @@ export function isQuestionMenu(screen: string, tool: string | null | undefined):
 const MAX_MENUS = 3;
 
 /**
+ * Clears the session's unread flag. That flag is only telemetry for the dashboard: a failure to write the status
+ * (on Windows the rename can still fail while the hook writes the same file) is reported, never fatal to the stage.
+ */
+export function markReadQuietly(cx: Pick<Clamux, "markRead">, name: string, onWarn?: (text: string) => void): void {
+  try {
+    cx.markRead(name);
+  } catch (e) {
+    onWarn?.(`could not update the status of ${name}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/**
  * Sends a prompt and waits until the agent finishes the turn. Permission prompts are denied (Escape) and the
  * agent is told why, up to `maxDenials` times; then the stage stops and the task waits for you.
  */
 export async function turn(cx: Clamux, name: string, prompt: string, opts: TurnOptions): Promise<{ answer: string | null; denials: number }> {
-  cx.markRead(name);
+  markReadQuietly(cx, name, opts.onWarn);
   const sentAt = Date.now() / 1000;
   opts.beforeSend?.(sentAt);
   await cx.send(name, prompt, { force: true });
@@ -221,6 +234,9 @@ export async function awaitTurn(cx: Clamux, name: string, sentAt: number, opts: 
         background = null;
       }
       cx.markRead(name);
+    if (s.state === "working") started = true;
+    if (s.state === "idle" && (started || (readStatus(name)?.since ?? 0) >= sentAt)) {
+      markReadQuietly(cx, name, opts.onWarn);
       // The reply's last lines can land in the transcript a moment after the session reports idle.
       for (let i = 0; i < 20; i++) {
         const a = cx.lastAnswer(name);
@@ -242,7 +258,7 @@ export async function awaitTurn(cx: Clamux, name: string, sentAt: number, opts: 
       }
       await cx.press(name, "Escape");
       await sleep(1500);
-      cx.markRead(name);
+      markReadQuietly(cx, name, opts.onWarn);
       sentAt = Date.now() / 1000;
       await cx.send(name, menu ? askInReply(opts.question!) : DENIED, { force: true });
       started = false;

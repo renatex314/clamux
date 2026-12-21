@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeAtomic } from "../atomic.js";
 import { HOME_DIR } from "../paths.js";
 
 export const PIPE_DIR = () => path.join(HOME_DIR, "pipeline");
@@ -117,9 +118,7 @@ export function taskAccount(t: Task, pipelineAccount: string | undefined): strin
 export function writeTask(t: Task): void {
   t.updatedAt = Date.now();
   fs.mkdirSync(TASK_DIR(), { recursive: true });
-  const tmp = `${taskFile(t.id)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(t, null, 2));
-  fs.renameSync(tmp, taskFile(t.id));
+  writeAtomic(taskFile(t.id), JSON.stringify(t, null, 2));
 }
 
 export function removeTask(id: string): void {

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { writeAtomic } from "./atomic.js";
 import { RUN_DIR, configFile, errorFile, registryFile, screenFile } from "./paths.js";
 
 export interface Registry {
@@ -18,9 +19,7 @@ export function readRegistry(name: string): Registry | null {
 
 export function writeRegistry(name: string, info: Registry): void {
   fs.mkdirSync(RUN_DIR, { recursive: true });
-  const tmp = `${registryFile(name)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(info));
-  fs.renameSync(tmp, registryFile(name));
+  writeAtomic(registryFile(name), JSON.stringify(info));
 }
 
 export function pidAlive(pid: number): boolean {

@@ -5,6 +5,7 @@ import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { ErrorCode } from "./errors.js";
+import { renameRetry } from "./atomic.js";
 import { childEnv } from "./env.js";
 import { selfName } from "./identity.js";
 import type { HostConfig } from "./host.js";
@@ -751,7 +752,7 @@ export async function renameSession(name: string, to: string): Promise<Result> {
   }
   for (const dir of [STATUS_DIR, SAVED_DIR]) {
     try {
-      fs.renameSync(path.join(dir, `${name}.json`), path.join(dir, `${to}.json`));
+      renameRetry(path.join(dir, `${name}.json`), path.join(dir, `${to}.json`));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") return fail("INVALID", e instanceof Error ? e.message : String(e));
     }
