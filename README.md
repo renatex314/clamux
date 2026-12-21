@@ -235,7 +235,7 @@ What the agents write (summaries, questions, notes) is markdown, and is drawn as
 
 **Built-in pipelines**: `code-change` (implement → checks → review → approve, the default), `single-agent`, `research` and `parallel` (two agents at once, then a review). `clamux pipeline pipelines` lists what a project can use and whether each one is valid.
 
-**Your own pipelines** are YAML files in `.clamux/pipelines/` (the project's, versioned with it) or `~/.clamux/pipelines/` (yours, for every project). Start from a built-in one with `clamux pipeline init code-change --as my-flow`, then check it with `clamux pipeline check`.
+**Your own pipelines** are YAML files in `.clamux/pipelines/` (the project's, versioned with it) or `~/.clamux/pipelines/` (yours, for every project). Start from a built-in one with `clamux pipeline init code-change --as my-flow`, then check it with `clamux pipeline check` (it also warns, without failing, about a stage key nothing reads: a `deny:` written on the stage instead of under `permissions:`, a typo like `promt:`).
 
 ```yaml
 name: my-flow

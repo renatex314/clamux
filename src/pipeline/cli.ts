@@ -471,6 +471,7 @@ export async function runPipeline(argv: string[]): Promise<void> {
           console.log(`✓ ${p.name} (${p.source}): ${stageNames(p)}`);
           for (const n of feedbackNotes(p)) console.log(`    note: ${n}`);
         }
+        for (const w of p.warnings ?? []) console.log(`    warning: ${w}`);
       }
       if (bad) process.exit(1);
       return;

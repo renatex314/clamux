@@ -441,4 +441,54 @@ describe("clamux pipeline", () => {
     assert.match(t, /✓ t/);
     assert.doesNotMatch(t, /note:/);
   });
+  test("check warns about keys a stage does not have (deny outside permissions, typos), and still passes", async () => {
+    const odd = path.join(tmp, "odd.yaml");
+    fs.writeFileSync(odd, [
+      "name: odd",
+      "stages:",
+      "  - id: write",
+      "    type: agent",
+      "    prompt: do it",
+      "    deny: [\"Bash(rm *)\"]",
+      "    promt: typo",
+      "    run: npm test",
+      "    permissions: { alow: [Read] }",
+      "    goto: [{ on: fail, to: write, max: 2, maxx: 3 }]",
+      "  - id: both",
+      "    type: parallel",
+      "    stages:",
+      "      - { id: x, type: agent, prompt: a, keepsession: false }",
+      "      - { id: y, type: agent, prompt: b }",
+      "  - { id: ok, type: human, ask: fine?, whatever: 1 }",
+      "",
+    ].join("\n"));
+    const out = await clamux("pipeline", "check", odd); // warnings only: exit 0
+    assert.match(out, /✓ odd/);
+    assert.match(out, /warning: stage "write": unknown key "deny" \(ignored\): it goes under permissions:/);
+    assert.match(out, /warning: stage "write": unknown key "promt" \(ignored\): did you mean "prompt"\?/);
+    assert.match(out, /warning: stage "write": unknown key "run" \(ignored\): it is for run stages, and this is an agent stage/);
+    assert.match(out, /warning: stage "write": permissions: unknown key "alow" \(ignored\): did you mean "allow"\?/);
+    assert.match(out, /warning: stage "write": goto: unknown key "maxx" \(ignored\): did you mean "max"\?/);
+    assert.match(out, /warning: stage "x": unknown key "keepsession" \(ignored\): did you mean "keepSession"\?/);
+    assert.match(out, /warning: stage "ok": unknown key "whatever" \(ignored\)$/m);
+    assert.equal(out.match(/warning:/g).length, 7, out);
+
+    // A broken file shows its warnings too, under its errors; a clean one (and every built-in) shows none.
+    const bad = path.join(tmp, "bad2.yaml");
+    fs.writeFileSync(bad, "name: bad2\nstages:\n  - { id: a, type: agent, deny: [x] }\n");
+    const out2 = await clamuxFails("pipeline", "check", bad);
+    assert.match(out2, /an agent stage needs a prompt[\s\S]*warning: stage "a": unknown key "deny"/);
+    assert.doesNotMatch(await clamux("pipeline", "check", path.join(proj, ".clamux", "pipelines", "t.yaml")), /warning/);
+    const dir = fs.mkdtempSync(path.join(tmp, "tpl-"));
+    try {
+      for (const name of ["code-change", "single-agent", "research", "parallel"]) {
+        await run(process.execPath, [cli, "pipeline", "init", name, "--as", `tpl-${name}`], { cwd: dir, timeout: 60_000 });
+        const out3 = await clamux("pipeline", "check", path.join(dir, ".clamux", "pipelines", `tpl-${name}.yaml`));
+        assert.match(out3, /✓ /);
+        assert.doesNotMatch(out3, /warning/, `${name}: ${out3}`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
